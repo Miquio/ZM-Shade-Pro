@@ -42,7 +42,7 @@ if ($exists) {
 # Increment build version for release builds
 if (($config -eq "Release") -or
     ($config -eq "Release Signed")) {
-	$version[2] += 1
+	$version[2] += 0
 	"Updating version to $([string]::Join('.', $version)) ..."
 }
 elseif ($exists -and -not $needsRewrite) {

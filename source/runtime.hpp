@@ -471,7 +471,6 @@ namespace reshade
 		int _effects_group_expand_mode_cache = 0; // 0=展开所有, 1=展开启用, 2=折叠所有
 		bool _show_hidden_cache = false;
 		bool _show_enabled_only_cache = false;
-		bool _show_perf_time = true;
 		float _variable_editor_height = 200.0f;
 		#pragma endregion
 

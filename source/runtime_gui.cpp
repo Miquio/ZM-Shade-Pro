@@ -43,10 +43,18 @@ static void apply_group_mode()
 	else
 		s_group_action = 2;
 }
+
 static bool s_show_hidden = false;       // 显示隐藏的着色器
 static bool s_show_enabled_only = false; // 仅显示启用的着色器
 static std::vector<std::string> s_user_hidden_techs;
 static std::vector<std::string> s_pending_hide_techs; // 仅显示启用模式下，取消勾选后待隐藏的着色器（重载后才隐藏）
+
+// === 加载耗时计时（独立于 overlay 状态） ===
+static std::chrono::steady_clock::time_point s_reload_start_time;   // 最近一次重载开始时间点
+static size_t s_reload_recorded_count = 0;                          // 已记录耗时的 reload_count
+static bool s_reload_timing_active = false;                         // 是否正在计时（防止重复触发）
+static float s_last_load_duration = 0.0f;                           // 上次加载耗时（秒）
+
 
 // === 组标签编辑状态（独立 IME 通道）===
 static bool s_group_ime_edit_active = false;       // 是否处于组标签编辑模式
@@ -56,6 +64,7 @@ static std::mutex s_group_ime_mutex;               // 结果互斥锁（IME 线�
 static std::string s_group_ime_result;             // IME 输入结果
 static bool s_group_ime_done = false;              // IME 对话框已关闭，等待处理
 static size_t s_scroll_to_effect = std::numeric_limits<size_t>::max(); // 编辑组标签后需滚动到的效果索引
+static std::string s_scroll_to_tech_name;                               // 编辑组标签后需滚动到的着色器名称
 
 // === 自定义光标皮肤 ===
 struct cursor_skin_entry {
@@ -67,6 +76,7 @@ struct cursor_skin_entry {
 	int hot_y = 0;
 	bool loaded = false;
 };
+
 static cursor_skin_entry s_cursor_skins[ImGuiMouseCursor_COUNT];
 static bool s_skins_loaded_global = false;
 static WNDPROC s_orig_wnd_proc = nullptr;
@@ -245,19 +255,20 @@ static void load_all_cursor_skins(reshade::api::device *device, reshade::api::co
 // === Logo 加载进度纹理 ===
 static reshade::api::resource      s_logo_tex = {};
 static reshade::api::resource_view s_logo_srv = {};
-static bool s_logo_loaded = false;
+static int s_logo_width = 0;   // Logo 原始像素宽度
+static int s_logo_height = 0;  // Logo 原始像素高度
 
-/// <summary>
+// === Logo 中心纹理（始终显示） ===
+static reshade::api::resource      s_logo_overlay_tex = {};
+static reshade::api::resource_view s_logo_overlay_srv = {};
+
 /// 从 RC 资源加载 Logo PNG 并创建 GPU 纹理与 SRV。
 /// 首次调用时执行解码与资源创建，后续调用返回缓存状态。
 /// 纹理创建失败时返回 false，调用方应回退至原始 spinner。
-/// </summary>
 static bool load_logo_texture(reshade::api::device *device, reshade::api::command_queue *queue)
 {
-	if (s_logo_loaded)
-		return s_logo_srv != 0;
-
-	s_logo_loaded = true;
+	if (s_logo_srv.handle != 0)
+		return true;
 
 	// 从 RC 资源加载 PNG 数据
 	const reshade::resources::data_resource logo_res = reshade::resources::load_data_resource(IDR_LOGO);
@@ -272,6 +283,10 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 
 	if (pixels == nullptr)
 		return false;
+
+	// 记录 Logo 原始尺寸，用于后续计算显示尺寸以消除锯齿
+	s_logo_width = width;
+	s_logo_height = height;
 
 	// 创建 GPU 纹理并上传像素数据
 	const bool tex_created = device->create_resource(
@@ -317,16 +332,77 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 	}
 
 	stbi_image_free(pixels);
+
+	// 加载logo中心图片（IDR_LOGO_OVERLAY）
+	// 加载叠加层图片（IDR_LOGO_OVERLAY）
+	const reshade::resources::data_resource overlay_res = reshade::resources::load_data_resource(IDR_LOGO_OVERLAY);
+	if (overlay_res.data != nullptr && overlay_res.data_size > 0)
+	{
+		int overlay_w = 0, overlay_h = 0, overlay_c = 0;
+		unsigned char *overlay_pixels = stbi_load_from_memory(
+			static_cast<const unsigned char *>(overlay_res.data),
+			static_cast<int>(overlay_res.data_size),
+			&overlay_w, &overlay_h, &overlay_c, 4);
+
+		if (overlay_pixels != nullptr)
+		{
+			// 叠加层使用其原始尺寸创建纹理，不进行运行时缩放
+			// 注意：叠加层图片应在 RC 资源中预缩放到与 Logo 主图一致的尺寸
+			const bool ov_tex_created = device->create_resource(
+				reshade::api::resource_desc(
+				static_cast<uint32_t>(overlay_w), static_cast<uint32_t>(overlay_h), 1, 1,
+				reshade::api::format::r8g8b8a8_unorm, 1,
+				reshade::api::memory_heap::default_,
+				reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest),
+				nullptr,
+				reshade::api::resource_usage::shader_resource,
+				&s_logo_overlay_tex);
+
+			if (ov_tex_created)
+			{
+				device->create_resource_view(
+					s_logo_overlay_tex,
+					reshade::api::resource_usage::shader_resource,
+					reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm),
+					&s_logo_overlay_srv);
+
+				reshade::api::command_list *cmd_list = queue->get_immediate_command_list();
+				cmd_list->barrier(s_logo_overlay_tex,
+					reshade::api::resource_usage::shader_resource,
+					reshade::api::resource_usage::copy_dest);
+
+				const reshade::api::subresource_box ov_box = {
+					0, 0, 0,
+					static_cast<uint32_t>(overlay_w),
+					static_cast<uint32_t>(overlay_h),
+					1
+				};
+				cmd_list->update_texture_region(
+					reshade::api::subresource_data {
+						overlay_pixels,
+						static_cast<uint32_t>(overlay_w) * 4,
+						static_cast<uint32_t>(overlay_w) * static_cast<uint32_t>(overlay_h) * 4
+					},
+					s_logo_overlay_tex, 0, &ov_box);
+
+				cmd_list->barrier(s_logo_overlay_tex,
+					reshade::api::resource_usage::copy_dest,
+					reshade::api::resource_usage::shader_resource);
+			}
+
+			stbi_image_free(overlay_pixels);
+		}
+	}
 	return s_logo_srv != 0;
 }
 
-/// <summary>
 /// 绘制 Logo 加载进度动画。
 /// 每个箭头对应 25% 进度，裁剪矩形从中心点沿对角线方向逐步扩展。
 /// 百分比文字显示在 Logo 正下方。
 /// </summary>
 /// <param name="progress">加载进度，取值范围 [0.0, 1.0]</param>
 /// <param name="centered">true 时在窗口中央绘制（主界面）；false 时在光标位置绘制（顶栏）</param>
+
 static void draw_loading_logo(float progress, bool centered = false)
 {
 	if (s_logo_srv == 0)
@@ -336,7 +412,6 @@ static void draw_loading_logo(float progress, bool centered = false)
 	float logo_size;
 	if (centered)
 	{
-		// 主界面居中模式：较大尺寸（直径 64 * FontSize / 13，默认字号下约 96px）
 		logo_size = 64.0f * ImGui::GetFontSize() / 13.0f;
 		const ImVec2 win_min = ImGui::GetWindowPos();
 		const ImVec2 win_size = ImGui::GetWindowSize();
@@ -346,7 +421,6 @@ static void draw_loading_logo(float progress, bool centered = false)
 	}
 	else
 	{
-		// 顶栏左上角模式：较小尺寸（直径 48 * FontSize / 13，默认字号下约 48px）
 		logo_size = 48.0f * ImGui::GetFontSize() / 13.0f;
 		pos = ImGui::GetCursorScreenPos();
 	}
@@ -416,12 +490,21 @@ static void draw_loading_logo(float progress, bool centered = false)
 		ImVec2(mid.x - text_size.x * 0.5f, max.y + 4.0f),
 		ImGui::GetColorU32(ImGuiCol_Text),
 		buffer);
+
+	// 叠加层：始终完全显示在 Logo 之上
+    // 叠加层图片应与 Logo 主图尺寸一致，否则需确保两者在 RC 资源中预缩放到相同尺寸
+	if (s_logo_overlay_srv != 0)
+	{
+		draw_list->AddImage(s_logo_overlay_srv.handle, min, max, ImVec2(0, 0), ImVec2(1, 1));
+	}
+	// 添加占位控件，使 auto-resize 窗口正确计算高度
+	ImGui::Dummy(ImVec2(logo_size, logo_size + text_size.y + 4.0f));
 }
 
 // ===  IME 输入窗口 ===
 static std::mutex         s_ime_mutex;
 static std::string        s_ime_result;
-static std::wstring       s_ime_initial_text;
+static std::atomic<bool>  s_ime_is_group_edit { false };  // 新增：标记当前是否为组标签编辑模式
 static std::atomic<bool>  s_ime_active { false };
 static std::atomic<bool>  s_ime_filter_pending { false };
 static std::atomic<bool>  s_ime_closing { false };
@@ -530,6 +613,16 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 	return CallWindowProcW(s_orig_edit_proc, hwnd, msg, wp, lp);
 }
 
+static void close_ime_dialog(HWND hwnd, bool set_filter_pending = false)
+{
+	s_ime_closing = true;
+	s_ime_active = false;
+	// s_ime_is_group_edit 由 UI 线程在完成组标签结果处理后清除
+	if (set_filter_pending)
+		s_ime_filter_pending = true;
+	DestroyWindow(hwnd);
+}
+
 static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
 	switch (msg)
@@ -554,12 +647,16 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		s_orig_edit_proc = (WNDPROC)SetWindowLongPtrW(
 			edit, GWLP_WNDPROC, (LONG_PTR)edit_subclass_proc);
 
-		if (!s_ime_initial_text.empty())
+		// 从 CREATESTRUCT 的 lpCreateParams 获取初始文本
+		LPCREATESTRUCTW cs = reinterpret_cast<LPCREATESTRUCTW>(lp);
+		std::wstring *initial_wstr = reinterpret_cast<std::wstring *>(cs->lpCreateParams);
+		if (initial_wstr && !initial_wstr->empty())
 		{
-			SetWindowTextW(edit, s_ime_initial_text.c_str());
+			SetWindowTextW(edit, initial_wstr->c_str());
 			int len = GetWindowTextLengthW(edit);
 			SendMessageW(edit, EM_SETSEL, len, len);
 		}
+		delete initial_wstr;  // 释放内存
 
 		if (!s_ime_font_path.empty())
 		{
@@ -597,13 +694,11 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			KillTimer(hwnd, 1001);
 			if (!s_ime_closing && GetForegroundWindow() != hwnd)
 			{
-				s_ime_closing = true;
-				s_ime_active = false;
-				if (s_group_ime_edit_active)
+				if (s_ime_is_group_edit.load())
 					s_group_ime_done = true; // 组标签模式：仅标记完成，不触发搜索过滤
 				else
 					s_ime_filter_pending = true;
-				DestroyWindow(hwnd);
+				close_ime_dialog(hwnd, false);
 			}
 		}
 		return 0;
@@ -615,7 +710,7 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			char buf[768] = {};
 			WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, sizeof(buf), nullptr, nullptr);
 
-			if (s_group_ime_edit_active)
+			if (s_ime_is_group_edit.load())
 			{
 				// 组标签编辑模式：结果写入独立通道，不触碰搜索框结果
 				std::lock_guard<std::mutex> lock(s_group_ime_mutex);
@@ -632,29 +727,23 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		if (LOWORD(wp) == IDOK && !s_ime_closing)
 		{
-			s_ime_closing = true;
-			s_ime_active = false;
-			if (s_group_ime_edit_active)
+			if (s_ime_is_group_edit.load())
 				s_group_ime_done = true;
-			DestroyWindow(hwnd);
+			close_ime_dialog(hwnd);
 			return 0;
 		}
 		if (LOWORD(wp) == IDCANCEL && !s_ime_closing)
 		{
-			s_ime_closing = true;
-			s_ime_active = false;
-			if (s_group_ime_edit_active)
+			if (s_ime_is_group_edit.load())
 				s_group_ime_done = true;
-			DestroyWindow(hwnd);
+			close_ime_dialog(hwnd);
 			return 0;
 		}
 		break;
 	case WM_CLOSE:
-		s_ime_closing = true;
-		s_ime_active = false;
-		if (s_group_ime_edit_active)
+		if (s_ime_is_group_edit.load())
 			s_group_ime_done = true;
-		DestroyWindow(hwnd);
+		close_ime_dialog(hwnd);
 		return 0;
 	case WM_DESTROY:
 		PostQuitMessage(0);
@@ -668,6 +757,7 @@ static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y
 	s_ime_active = true;
 	s_ime_closing = false;
 	s_ime_filter_pending = false;
+	s_ime_is_group_edit = s_group_ime_edit_active;
 	s_ime_edit_width = edit_width > 0 ? edit_width : 300;
 	s_ime_edit_height = edit_height > 0 ? edit_height : 25;
 	s_ime_font_size = font_size > 0 ? font_size : 13;
@@ -675,18 +765,15 @@ static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y
 	s_ime_target_x.store(pos_x);
 	s_ime_target_y.store(pos_y);
 
+	// 将初始文本转换为宽字符串，通过 lpParam 传递
+	std::wstring *initial_wstr = new std::wstring();
 	if (initial_text != nullptr && initial_text[0] != '\0')
 	{
 		int wlen = MultiByteToWideChar(CP_UTF8, 0, initial_text, -1, nullptr, 0);
-		s_ime_initial_text.resize(wlen);
+		initial_wstr->resize(wlen);
 		MultiByteToWideChar(CP_UTF8, 0, initial_text, -1,
-							s_ime_initial_text.data(), wlen);
+							initial_wstr->data(), wlen);
 	}
-	else
-	{
-		s_ime_initial_text.clear();
-	}
-
 	if (s_group_ime_edit_active)
 	{
 		std::lock_guard<std::mutex> lock(s_group_ime_mutex);
@@ -697,8 +784,7 @@ static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y
 		std::lock_guard<std::mutex> lock(s_ime_mutex);
 		s_ime_result = initial_text ? initial_text : "";
 	}
-
-	std::thread([pos_x, pos_y, edit_width, edit_height]()
+	std::thread([pos_x, pos_y, edit_width, edit_height, initial_wstr]()
 	{
 		static const wchar_t *cls = L"ReShadeIMEInput";
 		WNDCLASSEXW wc = { sizeof(wc) };
@@ -715,7 +801,9 @@ static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y
 			cls, nullptr,
 			WS_POPUP,
 			pos_x, pos_y, win_w, win_h,
-			nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+			nullptr, nullptr, GetModuleHandleW(nullptr),
+			initial_wstr);
+
 
 		ShowWindow(hwnd, SW_SHOW);
 		SetForegroundWindow(hwnd);
@@ -848,13 +936,6 @@ static std::string_view get_localized_annotation(T &object, const std::string_vi
 
 static const ImVec4 COLOR_RED = ImColor(240, 100, 100);
 static const ImVec4 COLOR_YELLOW = ImColor(204, 204, 0);
-static ImVec4 get_perf_color(float ms, float alpha = 1.0f)
-{
-	if (ms < 1.0f) return ImVec4(0.4f, 0.9f, 0.4f, alpha);
-	if (ms < 3.0f) return ImVec4(0.9f, 0.9f, 0.2f, alpha);
-	if (ms < 5.0f) return ImVec4(1.0f, 0.6f, 0.2f, alpha);
-	return ImVec4(1.0f, 0.3f, 0.3f, alpha);
-}
 
 static bool toggle_technique_hidden_annotation(const std::filesystem::path &source_file, const std::string &tech_name)
 {
@@ -1053,8 +1134,34 @@ static bool set_technique_ui_group_annotation(const std::filesystem::path &sourc
 			if (cand_start == std::string::npos)
 				break;
 
-			// 找到对应的 >
-			size_t cand_end = content.find('>', cand_start + 1);
+			// 找到对应的 >（排除字符串字面量内部的 >）
+			size_t cand_end = std::string::npos;
+			{
+				size_t gt_search = cand_start + 1;
+				while (true)
+				{
+					size_t gt_pos = content.find('>', gt_search);
+					if (gt_pos == std::string::npos)
+						break;
+
+					// 检查此 > 是否在字符串字面量内部（统计 < 和 > 之间 " 的奇偶性）
+					bool inside_string = false;
+					for (size_t i = cand_start + 1; i < gt_pos; ++i)
+					{
+						if (content[i] == '"')
+							inside_string = !inside_string;
+					}
+
+					if (!inside_string)
+					{
+						cand_end = gt_pos;
+						break;
+					}
+
+					// 此 > 在字符串内部，继续向后搜索
+					gt_search = gt_pos + 1;
+				}
+			}
 			if (cand_end == std::string::npos)
 				break;
 
@@ -1138,11 +1245,37 @@ static bool set_technique_ui_group_annotation(const std::filesystem::path &sourc
 						(content[param_beg - 1] == ' ' || content[param_beg - 1] == '	'))
 						param_beg--;
 
-					const size_t semi = content.find(';', group_pos);
-					if (semi == std::string::npos || semi >= ann_end)
-						return false;
-					content.erase(param_beg, semi - param_beg + 1);
+					// 找到参数末尾的分号，跳过字符串值内部的 ;
+					size_t semi = std::string::npos;
+					{
+						size_t semi_search = group_pos;
+						while (true)
+						{
+							size_t cand_semi = content.find(';', semi_search);
+							if (cand_semi == std::string::npos || cand_semi >= ann_end)
+								break;
 
+							bool inside_string = false;
+							for (size_t i = group_pos; i < cand_semi; ++i)
+							{
+								if (content[i] == '"')
+									inside_string = !inside_string;
+							}
+
+							if (!inside_string)
+							{
+								semi = cand_semi;
+								break;
+							}
+
+							semi_search = cand_semi + 1;
+						}
+					}
+
+					if (semi == std::string::npos)
+						return false;
+
+					content.erase(param_beg, semi - param_beg + 1);
 					// 若注释区因此变为空，清理空 < >
 					const size_t new_ann_end = content.find('>', ann_start);
 					if (new_ann_end != std::string::npos)
@@ -1156,9 +1289,41 @@ static bool set_technique_ui_group_annotation(const std::filesystem::path &sourc
 				{
 					// 替换已有 ui_group 的值
 					const size_t eq = content.find('=', group_pos);
-					const size_t semi = content.find(';', eq);
-					if (eq == std::string::npos || semi == std::string::npos || semi >= ann_end)
+					if (eq == std::string::npos || eq >= ann_end)
 						return false;
+
+					// 找到参数末尾的分号，跳过字符串值内部的 ;
+					size_t semi = std::string::npos;
+					{
+						size_t semi_search = eq + 1;
+						while (true)
+						{
+							size_t cand_semi = content.find(';', semi_search);
+							if (cand_semi == std::string::npos || cand_semi >= ann_end)
+								break;
+
+							// 检查此 ; 是否在字符串字面量内部（统计 = 和 ; 之间 " 的奇偶性）
+							bool inside_string = false;
+							for (size_t i = eq + 1; i < cand_semi; ++i)
+							{
+								if (content[i] == '"')
+									inside_string = !inside_string;
+							}
+
+							if (!inside_string)
+							{
+								semi = cand_semi;
+								break;
+							}
+
+							// 此 ; 在字符串内部，继续向后搜索
+							semi_search = cand_semi + 1;
+						}
+					}
+
+					if (semi == std::string::npos)
+						return false;
+
 					content.replace(eq + 1, semi - eq - 1, " \"" + group_value + "\"");
 				}
 			}
@@ -1420,16 +1585,15 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	config.get("OVERLAY", "EffectGroupingEnabled", _effects_grouping_enabled);
 	config.get("OVERLAY", "GroupMode", _effects_group_expand_mode_cache);
 	{
-		int show_hidden = _show_hidden_cache ? 1 : 0;
+		int show_hidden = s_show_hidden ? 1 : 0;
 		config.get("OVERLAY", "ShowHidden", show_hidden);
-		_show_hidden_cache = show_hidden != 0;
+		s_show_hidden = show_hidden != 0;
 	}
 	{
-		int show_enabled_only = _show_enabled_only_cache ? 1 : 0;
+		int show_enabled_only = s_show_enabled_only ? 1 : 0;
 		config.get("OVERLAY", "ShowEnabledOnly", show_enabled_only);
-		_show_enabled_only_cache = show_enabled_only != 0;
+		s_show_enabled_only = show_enabled_only != 0;
 	}
-	config.get("OVERLAY", "ShowPerfTime", _show_perf_time);
 	{
 		int effects_grouping_enabled = _effects_grouping_enabled ? 1 : 0;
 		config.get("OVERLAY", "EffectGroupingEnabled", effects_grouping_enabled);
@@ -1539,9 +1703,8 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("OVERLAY", "EffectGroupExpandMode", static_cast<int>(_effects_group_expand_mode));
 	config.set("OVERLAY", "EffectGroupingEnabled", _effects_grouping_enabled);
 	config.set("OVERLAY", "GroupMode", _effects_group_expand_mode_cache);
-	config.set("OVERLAY", "ShowHidden", _show_hidden_cache ? 1 : 0);
-	config.set("OVERLAY", "ShowEnabledOnly", _show_enabled_only_cache ? 1 : 0);
-	config.set("OVERLAY", "ShowPerfTime", _show_perf_time);
+	config.set("OVERLAY", "ShowHidden", s_show_hidden ? 1 : 0);
+	config.set("OVERLAY", "ShowEnabledOnly", s_show_enabled_only ? 1 : 0);
 	config.set("OVERLAY", "AutoSavePreset", _auto_save_preset);
 	config.set("OVERLAY", "ShowPresetTransitionMessage", _show_preset_transition_message);
 
@@ -1959,6 +2122,26 @@ void reshade::runtime::draw_gui()
 	_gather_gpu_statistics = false;
 	_effects_expanded_state &= 2;
 
+	// 检测加载状态变化，计算加载耗时（独立于 overlay 和 splash 窗口状态）
+	{
+		const bool is_now_loading = (_reload_remaining_effects != std::numeric_limits<size_t>::max());
+
+		if (is_now_loading && !s_reload_timing_active)
+		{
+			// 加载开始：记录起始时间
+			s_reload_start_time = std::chrono::steady_clock::now();
+			s_reload_timing_active = true;
+		}
+		else if (!is_now_loading && s_reload_timing_active && _reload_count != s_reload_recorded_count)
+		{
+			// 加载完成：记录耗时
+			const auto now = std::chrono::steady_clock::now();
+			s_last_load_duration = std::chrono::duration_cast<std::chrono::duration<float>>(
+				now - s_reload_start_time).count();
+			s_reload_recorded_count = _reload_count;
+			s_reload_timing_active = false;
+		}
+	}
 	if (!show_splash_window && !show_message_window && !show_statistics_window && !_show_overlay && _preview_texture == std::numeric_limits<size_t>::max()
 #if RESHADE_ADDON
 		&& !has_addon_event<addon_event::reshade_overlay>()
@@ -1971,7 +2154,8 @@ void reshade::runtime::draw_gui()
 			_input->block_keyboard_input(_block_input_next_frame);
 			_input->block_mouse_cursor_warping(_block_input_next_frame);
 		}
-		return; // Early-out to avoid costly ImGui calls when no GUI elements are on the screen
+		s_hide_system_cursor.store(false);
+		return;
 	}
 
 	build_font_atlas();
@@ -2190,6 +2374,7 @@ void reshade::runtime::draw_gui()
 		if (show_spinner)
 		{
 			const float progress = (_effects.size() - _reload_remaining_effects) / float(_effects.size());
+
 			if (!load_logo_texture(_device, _graphics_queue))
 			{
 				imgui::spinner(progress, 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
@@ -2660,7 +2845,8 @@ void reshade::runtime::draw_gui()
 				ImGui::GetForegroundDrawList()->AddImage(
 					skin->srv.handle,
 					ImVec2(mouse.x - skin->hot_x, mouse.y - skin->hot_y),
-					ImVec2(mouse.x - skin->hot_x + skin->w, mouse.y - skin->hot_y + skin->h));
+					ImVec2(mouse.x - skin->hot_x + skin->w,
+					mouse.y - skin->hot_y + skin->h));
 			}
 		}
 	}
@@ -3005,19 +3191,6 @@ void reshade::runtime::draw_gui_home()
 		ImGui::Spacing();
 	}
 
-	// 检测加载状态变化，计算加载耗时
-	static std::chrono::steady_clock::time_point s_load_start_time;
-	static float s_last_load_duration = 0.0f;
-	static bool s_was_loading = false;
-	{
-		bool is_loading_now = (_reload_remaining_effects != std::numeric_limits<size_t>::max());
-		if (is_loading_now && !s_was_loading)
-			s_load_start_time = std::chrono::steady_clock::now();
-		else if (!is_loading_now && s_was_loading)
-			s_last_load_duration = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_load_start_time).count();
-		s_was_loading = is_loading_now;
-	}
-
 	if (_reload_remaining_effects != std::numeric_limits<size_t>::max())
 	{
 		const float progress = (_effects.size() - _reload_remaining_effects) / float(_effects.size());
@@ -3038,8 +3211,6 @@ void reshade::runtime::draw_gui_home()
 		if (!s_group_mode_init)
 		{
 			s_group_mode = _effects_group_expand_mode_cache;
-			s_show_hidden = _show_hidden_cache;
-			s_show_enabled_only = _show_enabled_only_cache;
 			apply_group_mode();
 			s_group_mode_init = true;
 		}
@@ -3118,13 +3289,17 @@ void reshade::runtime::draw_gui_home()
 		if (s_ime_filter_pending)
 		{
 			s_ime_filter_pending = false;
-			std::lock_guard<std::mutex> lock(s_ime_mutex);
-			strncpy_s(_effect_filter, sizeof(_effect_filter),
-					  s_ime_result.c_str(), _TRUNCATE);
-			filter_changed = true;
+			// 防御性检查：确保不是组标签编辑模式的残留
+			if (!s_ime_is_group_edit)
+			{
+				std::lock_guard<std::mutex> lock(s_ime_mutex);
+				strncpy_s(_effect_filter, sizeof(_effect_filter),
+						  s_ime_result.c_str(), _TRUNCATE);
+				filter_changed = true;
+			}
 		}
 
-		if (filter_changed && _effect_filter[0] == '\0' && s_ime_active && !s_group_ime_edit_active)
+		if (filter_changed && _effect_filter[0] == '\0' && s_ime_active && !s_ime_is_group_edit)
 		{
 			s_ime_clear_pending = true;
 		}
@@ -3197,16 +3372,14 @@ void reshade::runtime::draw_gui_home()
 
 			ImGui::SameLine();
 
-			const char *btn_label = (s_group_mode == 0) ? "当前:展开所有分组" :
-				(s_group_mode == 1) ? "当前:展开启用分组" : "当前:折叠所有分组";
+			const char *btn_label = (s_group_mode == 1) ? "当前:展开启用组" :
+				(s_group_mode == 2) ? "当前:折叠所有组" : "当前:展开所有组";
 
 			if (ImGui::ButtonEx(btn_label, ImVec2(btn_w, 0), ImGuiButtonFlags_NoNavFocus))
 			{
 				s_group_mode++;
 				if (s_group_mode > 2) s_group_mode = 0;
-
 				apply_group_mode();
-
 				_effects_group_expand_mode_cache = s_group_mode;
 				save_config();
 			}
@@ -3216,7 +3389,6 @@ void reshade::runtime::draw_gui_home()
 			if (ImGui::ButtonEx(s_show_hidden ? "取消显示隐藏" : "显示隐藏", ImVec2(btn_w, 0), ImGuiButtonFlags_NoNavFocus))
 			{
 				s_show_hidden = !s_show_hidden;
-				_show_hidden_cache = s_show_hidden;
 				save_config();
 			}
 
@@ -3225,10 +3397,12 @@ void reshade::runtime::draw_gui_home()
 			if (ImGui::ButtonEx(s_show_enabled_only ? "取消显示启用" : "仅显示启用", ImVec2(btn_w, 0), ImGuiButtonFlags_NoNavFocus))
 			{
 				s_show_enabled_only = !s_show_enabled_only;
-				_show_enabled_only_cache = s_show_enabled_only;
+				apply_group_mode();
 				if (!s_show_enabled_only)
+				{
 					apply_group_mode();
-				    s_pending_hide_techs.clear(); // 关闭仅显示启用模式时清空延迟隐藏列表，避免残留影响下次开启
+					s_pending_hide_techs.clear();
+				}
 				save_config();
 			}
 		}
@@ -3247,7 +3421,6 @@ void reshade::runtime::draw_gui_home()
 			if (ImGui::ButtonEx(s_show_hidden ? "取消显示隐藏" : "显示隐藏", ImVec2(btn_w, 0), ImGuiButtonFlags_NoNavFocus))
 			{
 				s_show_hidden = !s_show_hidden;
-				_show_hidden_cache = s_show_hidden;
 				save_config();
 			}
 
@@ -3256,7 +3429,6 @@ void reshade::runtime::draw_gui_home()
 			if (ImGui::ButtonEx(s_show_enabled_only ? "取消显示启用" : "仅显示启用", ImVec2(btn_w, 0), ImGuiButtonFlags_NoNavFocus))
 			{
 				s_show_enabled_only = !s_show_enabled_only;
-				_show_enabled_only_cache = s_show_enabled_only;
 				save_config();
 			}
 		}
@@ -3279,7 +3451,7 @@ void reshade::runtime::draw_gui_home()
 			ImGui::TextDisabled("|  加载耗时 %.2fs", s_last_load_duration);
 		}
 
-		if (s_ime_active && !s_group_ime_edit_active) // 组标签编辑时保持其对话框位置，不被搜索框覆盖
+		if (s_ime_active && !s_ime_is_group_edit) // 组标签编辑时保持其对话框位置，不被搜索框覆盖
 		{
 			HWND game_hwnd = static_cast<HWND>(get_hwnd());
 			POINT pt = { (LONG)search_pos.x, (LONG)search_pos.y };
@@ -3710,7 +3882,6 @@ void reshade::runtime::draw_gui_settings()
 			modified |= ImGui::Checkbox(_("Show \"Force load all effects\" button"), &_show_force_load_effects_button);
 
 		modified |= ImGui::Checkbox(_("Group effect files with tabs instead of a tree"), &_variable_editor_tabs);
-		modified |= ImGui::Checkbox("显示着色器耗时", &_show_perf_time);
 
 #pragma region Style
 		if (ImGui::Combo(_("Global style"), &_style_index, "Dark\0Light\0Default\0Custom Simple\0Custom Advanced\0Solarized Dark\0Solarized Light\0"))
@@ -5526,9 +5697,10 @@ void reshade::runtime::draw_variable_editor()
 }
 struct tech_group_node {
 	std::string name;
-	std::vector<size_t> techniques;
 	std::vector<tech_group_node> children;
+	std::vector<size_t> techniques;
 	bool has_enabled = false;
+	size_t total_all_count = 0;
 };
 
 static tech_group_node *tech_find_or_create_child(std::vector<tech_group_node> &nodes, const std::string &name)
@@ -5547,6 +5719,7 @@ struct tech_render_cmd {
 	int uid;
 	bool has_enabled = false;
 	std::vector<size_t> group_indices;
+	size_t total_all_count = 0;
 };
 
 static void collect_node_indices(const tech_group_node &node, std::vector<size_t> &indices)
@@ -5557,19 +5730,37 @@ static void collect_node_indices(const tech_group_node &node, std::vector<size_t
 		collect_node_indices(child, indices);
 }
 
+static size_t collect_node_total_all_count(const tech_group_node &node)
+{
+	size_t count = node.total_all_count;
+	for (const auto &child : node.children)
+		count += collect_node_total_all_count(child);
+	return count;
+}
+
+static bool has_visible_content(const tech_group_node &node)
+{
+	if (!node.techniques.empty())
+		return true;
+	for (const auto &child : node.children)
+		if (has_visible_content(child))
+			return true;
+	return false;
+}
+
 static void tech_build_commands(const std::vector<tech_group_node> &nodes, std::vector<tech_render_cmd> &commands, int &uid_counter)
 {
 	for (const auto &node : nodes)
 	{
-		bool has_name = !node.name.empty();
-		bool has_content = !node.techniques.empty() || !node.children.empty();
-		if (!has_content) continue;
+		if (!has_visible_content(node))
+			continue;
 
-		if (has_name)
+		if (!node.name.empty())
 		{
 			std::vector<size_t> indices;
 			collect_node_indices(node, indices);
-			commands.push_back({ 0, node.name, 0, uid_counter++, node.has_enabled, std::move(indices) });
+			size_t total_all = collect_node_total_all_count(node);
+			commands.push_back({ 0, node.name, 0, uid_counter++, node.has_enabled, std::move(indices), total_all });
 		}
 
 		if (!node.children.empty())
@@ -5578,7 +5769,7 @@ static void tech_build_commands(const std::vector<tech_group_node> &nodes, std::
 		for (size_t idx : node.techniques)
 			commands.push_back({ 2, "", idx, 0 });
 
-		if (has_name)
+		if (!node.name.empty())
 			commands.push_back({ 1, "", 0, uid_counter++ });
 	}
 }
@@ -5791,6 +5982,65 @@ void reshade::runtime::draw_technique_editor()
 			const size_t technique_index = _technique_sorting[index];
 			const technique &tech = _techniques[technique_index];
 			const effect &effect = _effects[tech.effect_index];
+			if (!effect.compiled)
+				continue;
+
+			// 统计总数（在 should_show 过滤之前，仅排除隐藏的）
+			bool hidden_by_ann = tech.annotation_as_int("hidden") != 0;
+			bool hidden_by_user = std::find(s_user_hidden_techs.begin(), s_user_hidden_techs.end(), tech.name) != s_user_hidden_techs.end();
+			if (!((hidden_by_ann || hidden_by_user) && !s_show_hidden) && !(tech.hidden && !hidden_by_ann && !hidden_by_user))
+			{
+				// 该着色器应计入总数，解析组标签路径并递增每个节点的 total_all_count
+				std::string group_str(get_localized_annotation(tech, "ui_group", _current_language));
+				if (group_str.empty())
+				{
+					tech_find_or_create_child(_root_groups, "未分组")->total_all_count++;
+				}
+				else
+				{
+					size_t start = 0;
+					while (start <= group_str.size())
+					{
+						size_t end = group_str.find(';', start);
+						std::string path_str = (end == std::string::npos)
+							? group_str.substr(start)
+							: group_str.substr(start, end - start);
+
+						std::vector<std::string> path;
+						size_t pstart = 0;
+						while (pstart <= path_str.size())
+						{
+							size_t pend = path_str.find('>', pstart);
+							std::string part = (pend == std::string::npos)
+								? path_str.substr(pstart)
+								: path_str.substr(pstart, pend - pstart);
+							if (!part.empty())
+								path.push_back(part);
+							if (pend == std::string::npos) break;
+							pstart = pend + 1;
+						}
+
+						if (path.empty())
+						{
+							tech_find_or_create_child(_root_groups, "未分组")->total_all_count++;
+						}
+						else
+						{
+							tech_group_node *current = tech_find_or_create_child(_root_groups, path[0]);
+							current->total_all_count++;
+							for (size_t i = 1; i < path.size(); i++)
+							{
+								current = tech_find_or_create_child(current->children, path[i]);
+								current->total_all_count++;
+							}
+						}
+
+						if (end == std::string::npos) break;
+						start = end + 1;
+					}
+				}
+			}
+
 			if (!should_show(tech, effect))
 				continue;
 
@@ -5891,7 +6141,6 @@ void reshade::runtime::draw_technique_editor()
 		}
 	}
 
-
 	size_t hovered_technique_index = std::numeric_limits<size_t>::max();
 
 	if (s_group_action != 0)
@@ -5904,12 +6153,10 @@ void reshade::runtime::draw_technique_editor()
 				ImGuiID id = ImGui::GetID(id_str.c_str());
 				bool should_open = (s_group_action == 1) || (s_group_action == 3 && cmd.has_enabled);
 				ImGui::GetStateStorage()->SetInt(id, should_open ? 1 : 0);
-				ImGui::PushOverrideID(id); // 子组需要父组ID作为种子
+				ImGui::PushOverrideID(id);
 			}
 			else if (cmd.type == 1) // group_close
-			{
 				ImGui::PopID();
-			}
 		}
 		s_group_action = 0;
 	}
@@ -5927,7 +6174,8 @@ void reshade::runtime::draw_technique_editor()
 				for (size_t idx : cmd.group_indices)
 				{
 					const size_t ti = _technique_sorting[idx];
-					if (_techniques[ti].effect_index == s_scroll_to_effect)
+					if (_techniques[ti].effect_index == s_scroll_to_effect &&
+						(s_scroll_to_tech_name.empty() || _techniques[ti].name == s_scroll_to_tech_name))
 					{
 						contains_target = true;
 						break;
@@ -5956,11 +6204,11 @@ void reshade::runtime::draw_technique_editor()
 				ImGui::SetNextItemOpen((_effects_expanded_state >> 1) != 0);
 
 			bool open = parent_all_open && ImGui::TreeNodeEx(
-				(cmd.name + "###techgroup" + std::to_string(cmd.uid)).c_str(),
-				ImGuiTreeNodeFlags_DefaultOpen);
+	(cmd.name + "###techgroup" + std::to_string(cmd.uid)).c_str(),
+	ImGuiTreeNodeFlags_DefaultOpen);
 
-			// 分组头部增强 + 批量启用/禁用
-			if (open && parent_all_open && !cmd.group_indices.empty())
+			// 分组头部增强（无论折叠与否都显示计数）
+			if (parent_all_open && !cmd.group_indices.empty())
 			{
 				// 统计启用数量
 				size_t enabled_count = 0;
@@ -5969,56 +6217,17 @@ void reshade::runtime::draw_technique_editor()
 					if (_techniques[_technique_sorting[idx]].enabled)
 						enabled_count++;
 				}
-				bool all_enabled = (enabled_count == cmd.group_indices.size());
+
+				// 确定总数：在"仅显示启用"模式下使用预扫描的总数，否则使用可见的组内索引数
+				size_t total_count = cmd.total_all_count > 0 ? cmd.total_all_count : cmd.group_indices.size();
+				bool all_enabled = (enabled_count == total_count);
 
 				// 显示 启用数/总数 标签
 				ImGui::SameLine();
 				ImU32 tag_color = all_enabled ? IM_COL32(64, 180, 62, 180) : (enabled_count > 0 ? IM_COL32(229, 133, 34, 180) : IM_COL32(128, 128, 128, 100));
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(tag_color));
-				ImGui::Text("(%zu/%zu)", enabled_count, cmd.group_indices.size());
+				ImGui::Text("(%zu/%zu)", enabled_count, total_count);
 				ImGui::PopStyleColor();
-				// 禁用组 / 恢复上次
-				ImGui::SameLine();
-				static std::unordered_map<int, std::vector<bool>> s_group_last_state;
-				int group_key = cmd.uid;
-				bool has_saved = s_group_last_state.find(group_key) != s_group_last_state.end();
-
-				bool group_checked = !has_saved;
-				ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-				if (ImGui::Checkbox(("##grp" + std::to_string(cmd.uid)).c_str(), &group_checked))
-				{
-					if (!has_saved)
-					{
-						std::vector<bool> &saved = s_group_last_state[group_key];
-						saved.resize(cmd.group_indices.size());
-						for (size_t i = 0; i < cmd.group_indices.size(); i++)
-						{
-							technique &t = _techniques[_technique_sorting[cmd.group_indices[i]]];
-							saved[i] = t.enabled;
-							if (t.enabled)
-								disable_technique(t);
-						}
-					}
-					else
-					{
-						std::vector<bool> &saved = s_group_last_state[group_key];
-						for (size_t i = 0; i < cmd.group_indices.size(); i++)
-						{
-							technique &t = _techniques[_technique_sorting[cmd.group_indices[i]]];
-							if (saved[i] && !t.enabled)
-								enable_technique(t);
-							else if (!saved[i] && t.enabled)
-								disable_technique(t);
-						}
-						s_group_last_state.erase(group_key);
-					}
-					if (_auto_save_preset)
-						save_current_preset();
-					else
-						_preset_is_modified = true;
-				}
-				ImGui::PopStyleVar();
-				ImGui::SetItemTooltip(has_saved ? "取消禁用此分组" : "禁用此分组");
 			}
 
 			open_stack.push_back(open);
@@ -6040,13 +6249,14 @@ void reshade::runtime::draw_technique_editor()
 			if (s_scroll_to_effect != std::numeric_limits<size_t>::max())
 			{
 				const size_t ti = _technique_sorting[cmd.sort_index];
-				if (_techniques[ti].effect_index == s_scroll_to_effect)
+				if (_techniques[ti].effect_index == s_scroll_to_effect &&
+					(s_scroll_to_tech_name.empty() || _techniques[ti].name == s_scroll_to_tech_name))
 				{
 					ImGui::SetScrollHereY();
 					s_scroll_to_effect = std::numeric_limits<size_t>::max();
+					s_scroll_to_tech_name.clear();
 				}
 			}
-
 
 			const size_t index = cmd.sort_index;
 			const size_t technique_index = _technique_sorting[index];
@@ -6065,28 +6275,7 @@ void reshade::runtime::draw_technique_editor()
 			bool hidden_by_ann = tech.annotation_as_int("hidden") != 0;
 			bool hidden_by_user = std::find(s_user_hidden_techs.begin(), s_user_hidden_techs.end(), tech.name) != s_user_hidden_techs.end();
 
-			// 缓存上次启用时的耗时数据
-			static std::unordered_map<size_t, std::pair<uint64_t, uint64_t>> s_perf_cache; // index -> {gpu, cpu}
-			static size_t s_last_reload = 0;
-			if (s_last_reload != _reload_count)
-			{
-				s_last_reload = _reload_count;
-				s_perf_cache.clear();
-			}
-
-			uint64_t cur_gpu = tech.average_gpu_duration;
-			uint64_t cur_cpu = tech.average_cpu_duration;
-
-			if (tech.enabled && (cur_gpu > 0 || cur_cpu > 0))
-				s_perf_cache[index] = { cur_gpu, cur_cpu };
-
-			auto cache_it = s_perf_cache.find(index);
-			uint64_t show_gpu = (cache_it != s_perf_cache.end()) ? cache_it->second.first : 0;
-			uint64_t show_cpu = (cache_it != s_perf_cache.end()) ? cache_it->second.second : 0;
-
-			bool has_perf_time = show_gpu > 0 || show_cpu > 0;
-			bool use_gpu_time = show_gpu > 0;
-			// 卡片背景
+      		// 卡片背景
 			ImVec2 card_pos = ImGui::GetCursorScreenPos();
 			float card_h = ImGui::GetFrameHeight() + _imgui_context->Style.FramePadding.y * 2;
 
@@ -6303,6 +6492,7 @@ void reshade::runtime::draw_technique_editor()
 												_focused_effect = ei;
 												_effects_expanded_state = 3;  // 强制展开所有分组
 												s_scroll_to_effect = ei;
+												s_scroll_to_tech_name = s_group_ime_tech;  // 记录具体着色器名称
 
 												// 延迟重载效果
 												std::string effect_name = _effects[ei].source_file.filename().u8string();
@@ -6343,7 +6533,6 @@ void reshade::runtime::draw_technique_editor()
 								s_group_ime_edit_active = true;
 								s_group_ime_tech = tech.name;
 								s_group_ime_source = effect.source_file;
-								s_group_ime_done = false;
 
 								// 用按钮矩形位置定位 IME 窗口，使其覆盖在按钮上
 								const ImVec2 btn_min = ImGui::GetItemRectMin();
@@ -6409,18 +6598,10 @@ void reshade::runtime::draw_technique_editor()
 				ImGui::TextDisabled("%s", input::key_name(tech.toggle_key_data).c_str());
 			}
 
-			// 耗时显示
-			if (_show_perf_time && has_perf_time)
-			{
-				ImGui::SameLine(0, _imgui_context->Style.ItemInnerSpacing.x);
-				float perf_ms = (use_gpu_time ? show_gpu : show_cpu) * 1e-6f;
-				ImGui::TextColored(get_perf_color(perf_ms, tech.enabled ? 1.0f : 0.5f), "%.2fms", perf_ms);
-			}
-
 			if (draw_border)
 				ImGui::Separator();
 
-			// 绘制卡片背景和左侧状态竖条
+			// 绘制卡片背景
 			{
 				ImDrawList *dl = ImGui::GetWindowDrawList();
 				float w = ImGui::GetContentRegionAvail().x;
@@ -6434,10 +6615,6 @@ void reshade::runtime::draw_technique_editor()
 					? (hovered ? IM_COL32(0, 0, 0, 12) : IM_COL32(0, 0, 0, 6))
 					: (hovered ? IM_COL32(255, 255, 255, 12) : IM_COL32(255, 255, 255, 6));
 				dl->AddRectFilled(bg_min, bg_max, bg_color, 4.0f);
-
-				// 左侧状态竖条
-				ImU32 bar_color = tech.enabled ? IM_COL32(64, 180, 62, 200) : IM_COL32(128, 128, 128, 80);
-				dl->AddRectFilled(ImVec2(bg_min.x, bg_min.y), ImVec2(bg_min.x + 3, bg_max.y), bar_color, 2.0f);
 			}
 
 			ImGui::PopID();
@@ -6504,6 +6681,18 @@ void reshade::runtime::draw_technique_editor()
 	else
 	{
 		_selected_technique = std::numeric_limits<size_t>::max();
+	}
+
+	// 在 draw_technique_editor 的末尾添加
+	// 兜底清理：组标签 IME 被取消时，清除残留标志
+	if (s_ime_is_group_edit && !s_ime_active)
+	{
+		s_ime_is_group_edit = false;
+		s_group_ime_edit_active = false;
+		{
+			std::lock_guard<std::mutex> lock(s_ime_mutex);
+			s_ime_result.clear();
+		}
 	}
 
 	ImGui::EndDisabled();
@@ -7062,6 +7251,7 @@ void reshade::runtime::destroy_imgui_resources()
 			s_cursor_skins[i] = {};
 		}
 	}
+
 	s_skins_loaded_global = false;
 	if (s_logo_srv != 0)
 	{
@@ -7070,7 +7260,15 @@ void reshade::runtime::destroy_imgui_resources()
 		s_logo_srv = {};
 		s_logo_tex = {};
 	}
-	s_logo_loaded = false;
+	if (s_logo_overlay_srv != 0)
+	{
+		_device->destroy_resource_view(s_logo_overlay_srv);
+		_device->destroy_resource(s_logo_overlay_tex);
+		s_logo_overlay_srv = {};
+		s_logo_overlay_tex = {};
+	}
+	s_logo_width = 0;
+	s_logo_height = 0;
 
 }
 

@@ -24,6 +24,15 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *pAdapter, D3D_DRIVER_T
 		pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
 	reshade::log::message(reshade::log::level::info, "> Passing on to D3D11CreateDeviceAndSwapChain:");
 
+	// 拦截 WARP 软件渲染设备的创建，防止 ANGLE 通过 WARP fallback 路径
+    // 泄漏 D3D11 运行时全局 COM 引用。ANGLE 应使用硬件渲染路径或 REFERENCE 路径。
+	if (DriverType == D3D_DRIVER_TYPE_WARP)
+	{
+		reshade::log::message(reshade::log::level::warning,
+			"Blocked WARP D3D11 device creation to prevent DXGI runtime COM reference leak.");
+		return E_FAIL;
+	}
+
 	// The D3D runtime does this internally anyway, so to avoid duplicate hooks, always pass on to D3D11CreateDeviceAndSwapChain
 	return D3D11CreateDeviceAndSwapChain(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, nullptr, nullptr, ppDevice, pFeatureLevel, ppImmediateContext);
 }
@@ -41,6 +50,12 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 		"Redirecting D3D11CreateDeviceAndSwapChain(pAdapter = %p, DriverType = %d, Software = %p, Flags = %#x, pFeatureLevels = %p, FeatureLevels = %u, SDKVersion = %u, pSwapChainDesc = %p, ppSwapChain = %p, ppDevice = %p, pFeatureLevel = %p, ppImmediateContext = %p) ...",
 		pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
 
+	if (DriverType == D3D_DRIVER_TYPE_WARP)
+	{
+		reshade::log::message(reshade::log::level::warning,
+			"Blocked WARP D3D11 device creation to prevent DXGI runtime COM reference leak.");
+		return E_FAIL;
+	}
 	com_ptr<DXGIAdapter> adapter_proxy;
 	if (pAdapter && SUCCEEDED(pAdapter->QueryInterface(&adapter_proxy)))
 		pAdapter = adapter_proxy->_orig;

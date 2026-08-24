@@ -433,35 +433,177 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 	}
 #endif
 
+	// === 统一 GPU 资源清理与同步屏障 ===
+	// 在 on_reset (ClearState+Flush + destroy_swapchain) 已执行的基础上，
+	// 根据不同的 D3D 版本执行对应的深度清理，确保 addon 释放的 back buffer 引用
+	// 被 D3D 运行时完全处理，避免 ResizeBuffers 返回 DXGI_ERROR_INVALID_CALL。
+	switch (_direct3d_version)
+	{
+	case reshade::api::device_api::d3d10:
+	{
+		ID3D10Device *const device = static_cast<D3D10Device *>(
+			static_cast<ID3D10Device *>(_direct3d_device))->_orig;
+
+		// 清除所有状态绑定并刷新命令缓冲区
+		device->ClearState();
+		device->Flush();
+
+		// 多次 EVENT query 循环：触发 D3D10 运行时处理延迟销毁队列
+		D3D10_QUERY_DESC query_desc = {};
+		query_desc.Query = D3D10_QUERY_EVENT;
+		for (int i = 0; i < 4; ++i)
+		{
+			com_ptr<ID3D10Query> fence;
+			if (SUCCEEDED(device->CreateQuery(&query_desc, &fence)))
+			{
+				fence->End();
+				while (fence->GetData(nullptr, 0, 0) == S_FALSE)
+					Sleep(0);
+			}
+		}
+		break;
+	}
+	case reshade::api::device_api::d3d11:
+	{
+		ID3D11DeviceContext *const ctx = static_cast<D3D11Device *>(
+			static_cast<ID3D11Device *>(_direct3d_device))->_immediate_context->_orig;
+
+		ctx->ClearState();
+		ctx->Flush();
+
+		D3D11_QUERY_DESC query_desc = {};
+		query_desc.Query = D3D11_QUERY_EVENT;
+
+		// 前 4 次 fence 循环：处理 addon 释放的视图引用
+		for (int i = 0; i < 4; ++i)
+		{
+			com_ptr<ID3D11Query> fence;
+			if (SUCCEEDED(static_cast<ID3D11Device *>(
+				static_cast<ID3D11Device *>(_direct3d_device))->CreateQuery(&query_desc, &fence)))
+			{
+				ctx->End(fence.get());
+				while (ctx->GetData(fence.get(), nullptr, 0, 0) == S_FALSE)
+					Sleep(0);
+			}
+		}
+
+		// 后 4 次 fence 循环：处理 DXGI 运行时全局延迟销毁队列
+		// 包括 WARP 设备泄漏累积的残留引用
+		for (int i = 0; i < 4; ++i)
+		{
+			com_ptr<ID3D11Query> fence;
+			if (SUCCEEDED(static_cast<ID3D11Device *>(
+				static_cast<ID3D11Device *>(_direct3d_device))->CreateQuery(&query_desc, &fence)))
+			{
+				ctx->End(fence.get());
+				while (ctx->GetData(fence.get(), nullptr, 0, 0) == S_FALSE)
+					Sleep(0);
+			}
+		}
+
+		break;
+	}
+	case reshade::api::device_api::d3d12:
+	{
+		// D3D12 没有 immediate context，使用 command queue flush 确保
+		// GPU 完成所有对旧 back buffer 的访问
+		auto *command_queue = static_cast<D3D12CommandQueue *>(_direct3d_command_queue);
+		command_queue->flush_immediate_command_list();
+
+		// 创建临时 fence 并等待，确保 GPU 端完全完成
+		com_ptr<ID3D12Fence> fence;
+		if (SUCCEEDED(static_cast<ID3D12Device *>(_direct3d_device)->CreateFence(
+			0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+		{
+			// 获取原始 command queue 以发送 signal
+			com_ptr<ID3D12CommandQueue> orig_queue;
+			if (SUCCEEDED(command_queue->_orig->QueryInterface(IID_PPV_ARGS(&orig_queue))))
+			{
+				orig_queue->Signal(fence.get(), 1);
+
+				if (fence->GetCompletedValue() < 1)
+				{
+					// 等待 fence 完成（最多 1 秒）
+					const HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+					if (event != nullptr)
+					{
+						fence->SetEventOnCompletion(1, event);
+						WaitForSingleObject(event, 1000);
+						CloseHandle(event);
+					}
+				}
+			}
+		}
+		break;
+	}
+	}
+
 	g_in_dxgi_runtime = true;
-	const HRESULT hr = _orig->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
+	HRESULT hr = _orig->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
 	g_in_dxgi_runtime = was_in_dxgi_runtime;
+
 	if (SUCCEEDED(hr))
 	{
 		on_init(true);
 	}
-	else if (hr == DXGI_ERROR_INVALID_CALL) // Ignore invalid call errors since the device is still in a usable state afterwards
+	else if (hr == DXGI_ERROR_INVALID_CALL)
 	{
-#if RESHADE_ADDON
-		_orig_desc = prev_orig_desc;
-#endif
+		// 尝试通过 ResizeTarget 刷新窗口缓冲区状态，然后重试 ResizeBuffers
+		reshade::log::message(reshade::log::level::warning,
+			"IDXGISwapChain::ResizeBuffers failed with error code DXGI_ERROR_INVALID_CALL. "
+			"Attempting fallback via ResizeTarget.");
 
-		reshade::log::message(reshade::log::level::warning, "IDXGISwapChain::ResizeBuffers failed with error code DXGI_ERROR_INVALID_CALL. Runtime will be recreated on the next successful ResizeBuffers call.");
-		// Do NOT call on_init here, since the swap chain is in an invalid state.
-		// The runtime is left in the reset state and will be properly initialized
-		// on the next successful ResizeBuffers call.
-		on_init(true);
+		{
+			DXGI_MODE_DESC target_desc = {};
+			target_desc.Width = Width;
+			target_desc.Height = Height;
+			target_desc.Format = NewFormat;
+			target_desc.RefreshRate.Numerator = 0;
+			target_desc.RefreshRate.Denominator = 1;
+			target_desc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+			target_desc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+
+			// 调用 ResizeTarget 通知窗口管理器更新缓冲区尺寸，
+			// 这可以强制 DWM 释放旧的 back buffer 引用
+			g_in_dxgi_runtime = true;
+			_orig->ResizeTarget(&target_desc);
+			g_in_dxgi_runtime = was_in_dxgi_runtime;
+		}
+
+		// 重试 ResizeBuffers
+		g_in_dxgi_runtime = true;
+		hr = _orig->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
+		g_in_dxgi_runtime = was_in_dxgi_runtime;
+
+		if (SUCCEEDED(hr))
+		{
+			reshade::log::message(reshade::log::level::info,
+				"ResizeBuffers succeeded after ResizeTarget fallback.");
+			on_init(true);
+		}
+		else
+		{
+#if RESHADE_ADDON
+			_orig_desc = prev_orig_desc;
+#endif
+			reshade::log::message(reshade::log::level::warning,
+				"IDXGISwapChain::ResizeBuffers failed with error code DXGI_ERROR_INVALID_CALL "
+				"even after ResizeTarget fallback.");
+			on_init(true);
+		}
 	}
 	else
 	{
 #if RESHADE_ADDON
 		_orig_desc = prev_orig_desc;
 #endif
-
-		reshade::log::message(reshade::log::level::error, "IDXGISwapChain::ResizeBuffers failed with error code %s!", reshade::log::hr_to_string(hr).c_str());
+		reshade::log::message(reshade::log::level::error,
+			"IDXGISwapChain::ResizeBuffers failed with error code %s!",
+			reshade::log::hr_to_string(hr).c_str());
 	}
 
 	return hr;
+
 }
 HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeTarget(const DXGI_MODE_DESC *pNewTargetParameters)
 {
@@ -818,9 +960,37 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers1(UINT BufferCount, UINT W
 		com_ptr<IUnknown> command_queue_proxy;
 		query_device(present_queues[i], command_queue_proxy);
 	}
+	// D3D12 的 GPU 同步：确保 GPU 完成所有对旧 back buffer 的访问
+    // 之后再调用 ResizeBuffers1
+	if (_direct3d_version == reshade::api::device_api::d3d12)
+	{
+		auto *command_queue = static_cast<D3D12CommandQueue *>(_direct3d_command_queue);
+		command_queue->flush_immediate_command_list();
 
+		com_ptr<ID3D12Fence> fence;
+		if (SUCCEEDED(static_cast<ID3D12Device *>(_direct3d_device)->CreateFence(
+			0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+		{
+			com_ptr<ID3D12CommandQueue> orig_queue;
+			if (SUCCEEDED(command_queue->_orig->QueryInterface(IID_PPV_ARGS(&orig_queue))))
+			{
+				orig_queue->Signal(fence.get(), 1);
+
+				if (fence->GetCompletedValue() < 1)
+				{
+					const HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+					if (event != nullptr)
+					{
+						fence->SetEventOnCompletion(1, event);
+						WaitForSingleObject(event, 1000);
+						CloseHandle(event);
+					}
+				}
+			}
+		}
+	}
 	g_in_dxgi_runtime = true;
-	const HRESULT hr = static_cast<IDXGISwapChain3 *>(_orig)->ResizeBuffers1(BufferCount, Width, Height, NewFormat, SwapChainFlags, pCreationNodeMask, present_queues.p);
+	HRESULT hr = static_cast<IDXGISwapChain3 *>(_orig)->ResizeBuffers1(BufferCount, Width, Height, NewFormat, SwapChainFlags, pCreationNodeMask, present_queues.p);
 	g_in_dxgi_runtime = was_in_dxgi_runtime;
 	if (SUCCEEDED(hr))
 	{
@@ -828,13 +998,49 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers1(UINT BufferCount, UINT W
 	}
 	else if (hr == DXGI_ERROR_INVALID_CALL)
 	{
-#if RESHADE_ADDON
-		_orig_desc = prev_orig_desc;
-#endif
+		// 尝试通过 ResizeTarget 刷新窗口缓冲区状态
+		reshade::log::message(reshade::log::level::warning,
+			"IDXGISwapChain3::ResizeBuffers1 failed with error code DXGI_ERROR_INVALID_CALL. "
+			"Attempting fallback via ResizeTarget.");
 
-		reshade::log::message(reshade::log::level::warning, "IDXGISwapChain3::ResizeBuffers1 failed with error code DXGI_ERROR_INVALID_CALL. Runtime will be recreated on the next successful call.");
-		// Same as ResizeBuffers: do not call on_init on a failed swapchain.
-		on_init(true);
+		{
+			DXGI_MODE_DESC target_desc = {};
+			target_desc.Width = Width;
+			target_desc.Height = Height;
+			target_desc.Format = NewFormat;
+			target_desc.RefreshRate.Numerator = 0;
+			target_desc.RefreshRate.Denominator = 1;
+			target_desc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+			target_desc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+
+			g_in_dxgi_runtime = true;
+			_orig->ResizeTarget(&target_desc);
+			g_in_dxgi_runtime = was_in_dxgi_runtime;
+		}
+
+		// 重试 ResizeBuffers1
+		g_in_dxgi_runtime = true;
+		hr = static_cast<IDXGISwapChain3 *>(_orig)->ResizeBuffers1(
+			BufferCount, Width, Height, NewFormat, SwapChainFlags,
+			pCreationNodeMask, present_queues.p);
+		g_in_dxgi_runtime = was_in_dxgi_runtime;
+
+		if (SUCCEEDED(hr))
+		{
+			reshade::log::message(reshade::log::level::info,
+				"ResizeBuffers1 succeeded after ResizeTarget fallback.");
+			on_init(true);
+		}
+		else
+		{
+#if RESHADE_ADDON
+			_orig_desc = prev_orig_desc;
+#endif
+			reshade::log::message(reshade::log::level::warning,
+				"IDXGISwapChain3::ResizeBuffers1 failed with error code DXGI_ERROR_INVALID_CALL "
+				"even after ResizeTarget fallback.");
+			on_init(true);
+		}
 	}
 	else
 	{
@@ -931,17 +1137,48 @@ void DXGISwapChain::on_init([[maybe_unused]] bool resize)
 }
 void DXGISwapChain::on_reset([[maybe_unused]] bool resize)
 {
+	if (!_is_initialized)
+		return;
 
-	const unique_direct3d_device_lock lock(_direct3d_device, _direct3d_version, _direct3d_version == reshade::api::device_api::d3d12 ? static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->_mutex : _impl_mutex);
+	const unique_direct3d_device_lock lock(_direct3d_device, _direct3d_version,
+		_direct3d_version == reshade::api::device_api::d3d12
+			? static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->_mutex
+			: _impl_mutex);
+
+	// 强制清除 D3D context 状态，释放所有 OM 绑定，
+	// 确保后续 destroy_swapchain 和 ResizeBuffers 不会被残留引用阻塞
+	switch (_direct3d_version)
+	{
+	case reshade::api::device_api::d3d10:
+	{
+		ID3D10Device *const device = static_cast<D3D10Device *>(
+			static_cast<ID3D10Device *>(_direct3d_device))->_orig;
+		device->ClearState();
+		device->Flush();
+		break;
+	}
+	case reshade::api::device_api::d3d11:
+	{
+		ID3D11DeviceContext *const ctx = static_cast<D3D11Device *>(
+			static_cast<ID3D11Device *>(_direct3d_device))->_immediate_context->_orig;
+		ctx->ClearState();
+		ctx->Flush();
+		break;
+	}
+	case reshade::api::device_api::d3d12:
+		// D3D12 没有 immediate context，无需 ClearState
+		// 资源生命周期由 command queue fence 管理
+		break;
+	}
 
 	reshade::reset_effect_runtime(_impl);
 
 #if RESHADE_ADDON
+	// 始终调用 destroy_swapchain，确保 addon 释放其缓存的 back buffer 引用。
+	// ClearState + Flush 已确保 D3D11 context 无残留绑定，
+	// addon 在此事件中释放引用不会导致 ResizeBuffers 失败。
 	reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(_impl, resize);
-	if (!resize)
-		reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(_impl, resize);
 #endif
-
 	_is_initialized = false;
 }
 
@@ -950,9 +1187,6 @@ void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_P
 	// Some D3D11 games test presentation for timing and composition purposes
 	// These calls are not rendering related, but rather a status request for the D3D runtime and as such should be ignored
 	if ((flags & DXGI_PRESENT_TEST) != 0)
-		return;
-
-	if (!_is_initialized)
 		return;
 
 	// Also skip when the same frame is presented multiple times
