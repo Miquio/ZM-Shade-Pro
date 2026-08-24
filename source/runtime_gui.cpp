@@ -5732,10 +5732,7 @@ static void collect_node_indices(const tech_group_node &node, std::vector<size_t
 
 static size_t collect_node_total_all_count(const tech_group_node &node)
 {
-	size_t count = node.total_all_count;
-	for (const auto &child : node.children)
-		count += collect_node_total_all_count(child);
-	return count;
+	return node.total_all_count;
 }
 
 static bool has_visible_content(const tech_group_node &node)
