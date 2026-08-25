@@ -54,7 +54,9 @@ static std::chrono::steady_clock::time_point s_reload_start_time;   // 最近一
 static size_t s_reload_recorded_count = 0;                          // 已记录耗时的 reload_count
 static bool s_reload_timing_active = false;                         // 是否正在计时（防止重复触发）
 static float s_last_load_duration = 0.0f;                           // 上次加载耗时（秒）
-
+static std::unordered_map<std::string, float> s_effect_compile_times; // 效果文件路径 -> 编译耗时(秒)
+static std::vector<bool> s_prev_effect_compiled; // 上一帧各效果的编译状态快照
+static std::unordered_map<std::string, std::chrono::steady_clock::time_point> s_effect_compile_start_times; // 效果文件路径 -> 编译开始时间
 
 // === 组标签编辑状态（独立 IME 通道）===
 static bool s_group_ime_edit_active = false;       // 是否处于组标签编辑模式
@@ -2128,18 +2130,97 @@ void reshade::runtime::draw_gui()
 
 		if (is_now_loading && !s_reload_timing_active)
 		{
-			// 加载开始：记录起始时间
+			// 加载开始：记录起始时间，清除旧编译耗时记录
 			s_reload_start_time = std::chrono::steady_clock::now();
 			s_reload_timing_active = true;
+			s_effect_compile_times.clear();
+			s_prev_effect_compiled.assign(_effects.size(), false);
 		}
 		else if (!is_now_loading && s_reload_timing_active && _reload_count != s_reload_recorded_count)
 		{
-			// 加载完成：记录耗时
+			// 加载完成：记录总耗时，并确保所有已编译效果都被记录
 			const auto now = std::chrono::steady_clock::now();
 			s_last_load_duration = std::chrono::duration_cast<std::chrono::duration<float>>(
 				now - s_reload_start_time).count();
 			s_reload_recorded_count = _reload_count;
 			s_reload_timing_active = false;
+
+			// 记录最后一批编译完成的效果文件
+			for (size_t i = 0; i < _effects.size(); ++i)
+			{
+				if (_effects[i].compiled)
+				{
+					const std::string filename = _effects[i].source_file.filename().u8string();
+					if (s_effect_compile_times.find(filename) == s_effect_compile_times.end())
+					{
+						const float elapsed = std::chrono::duration_cast<std::chrono::duration<float>>(
+							now - s_reload_start_time).count();
+						s_effect_compile_times[filename] = elapsed;
+					}
+				}
+			}
+
+			// === 从日志文件解析精确的编译耗时，覆盖内存跟踪的近似值 ===
+			{
+				std::error_code ec;
+				std::filesystem::path log_path = global_config().path();
+				log_path.replace_extension(L".log");
+
+				FILE *file = _wfsopen(log_path.c_str(), L"r", SH_DENYNO);
+				if (file)
+				{
+					char line[4096];
+					while (fgets(line, sizeof(line), file))
+					{
+						const char compile_marker[] = "Successfully compiled '";
+						const char *found = strstr(line, compile_marker);
+						if (!found)
+							continue;
+
+						found += sizeof(compile_marker) - 1;
+						const char *path_end = strchr(found, '\'');
+						if (!path_end)
+							continue;
+
+						const std::string full_path(found, path_end - found);
+						const std::string filename = std::filesystem::path(full_path).filename().u8string();
+
+						const char in_marker[] = "in ";
+						const char *in_pos = strstr(path_end, in_marker);
+						if (!in_pos)
+							continue;
+
+						in_pos += sizeof(in_marker) - 1;
+						const float compile_time = static_cast<float>(std::atof(in_pos));
+
+						// 覆盖内存跟踪的近似值，使用日志中的精确值
+						s_effect_compile_times[filename] = compile_time;
+					}
+					fclose(file);
+				}
+			}
+		}
+		else if (is_now_loading && s_reload_timing_active)
+		{
+			// 加载过程中：逐帧检测每个效果文件的编译状态变化
+			const auto now = std::chrono::steady_clock::now();
+
+			// 确保跟踪数组大小与效果数量一致
+			if (s_prev_effect_compiled.size() != _effects.size())
+				s_prev_effect_compiled.assign(_effects.size(), false);
+
+			for (size_t i = 0; i < _effects.size(); ++i)
+			{
+				if (_effects[i].compiled && !s_prev_effect_compiled[i])
+				{
+					// 此效果文件刚编译完成，记录从加载开始到现在的累计耗时
+					const std::string filename = _effects[i].source_file.filename().u8string();
+					const float elapsed = std::chrono::duration_cast<std::chrono::duration<float>>(
+						now - s_reload_start_time).count();
+					s_effect_compile_times[filename] = elapsed;
+				}
+				s_prev_effect_compiled[i] = _effects[i].compiled;
+			}
 		}
 	}
 	if (!show_splash_window && !show_message_window && !show_statistics_window && !_show_overlay && _preview_texture == std::numeric_limits<size_t>::max()
@@ -6187,7 +6268,7 @@ void reshade::runtime::draw_technique_editor()
 			}
 		}
 	}
-
+	ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 12.0f);// 设置组层级缩进间距
 
 	for (const auto &cmd : commands)
 	{
@@ -6289,24 +6370,25 @@ void reshade::runtime::draw_technique_editor()
 
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(tech.enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled));
 
+				// 构建标签
 				std::string label(get_localized_annotation(tech, "ui_label", _current_language));
 				if (label.empty())
 					label = tech.name;
 				label += " [" + effect.source_file.filename().u8string() + ']';
-
 				if (hidden_by_ann || hidden_by_user)
 					label += " [隐藏]";
 
+				// 复选框
 				if (bool status = tech.enabled;
-					ImGui::Checkbox(label.c_str(), &status) && !force_enabled)
-				{
+					ImGui::Checkbox(label.c_str(), &status) && !force_enabled) {
 					modified = true;
-
 					if (status)
 					{
 						enable_technique(tech);
 						// 启用后立即从待隐藏列表移除，恢复正常显示逻辑
-						s_pending_hide_techs.erase(std::remove(s_pending_hide_techs.begin(), s_pending_hide_techs.end(), tech.name), s_pending_hide_techs.end());
+						s_pending_hide_techs.erase(
+							std::remove(s_pending_hide_techs.begin(), s_pending_hide_techs.end(), tech.name),
+							s_pending_hide_techs.end());
 					}
 					else
 					{
@@ -6315,6 +6397,41 @@ void reshade::runtime::draw_technique_editor()
 						if (s_show_enabled_only)
 							s_pending_hide_techs.push_back(tech.name);
 					}
+				}
+
+				// 显示编译耗时
+				const std::string effect_filename = effect.source_file.filename().u8string();
+				const auto compile_it = s_effect_compile_times.find(effect_filename);
+				if (compile_it != s_effect_compile_times.end())
+				{
+					const float compile_time = compile_it->second;
+					const ImVec4 &win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+					const float luminance = win_bg.x * 0.299f + win_bg.y * 0.587f + win_bg.z * 0.114f;
+					const bool is_dark_theme = luminance <= 0.5f;
+
+					ImVec4 time_color;
+					if (compile_time < 0.1f)
+					{
+						time_color = (luminance <= 0.5f)
+							? ImVec4(0.4f, 0.9f, 0.4f, 1.0f)      // 深色：绿色
+							: ImVec4(0.22f, 0.55f, 0.24f, 1.0f);   // 浅色：森林绿
+					}
+					else if (compile_time < 0.5f)
+					{
+						time_color = (luminance <= 0.5f)
+							? ImVec4(0.9f, 0.9f, 0.2f, 1.0f)       // 深色：黄色
+							: ImVec4(0.92f, 0.50f, 0.06f, 1.0f);   // 浅色：暧橙
+					}
+					else
+					{
+						time_color = (luminance <= 0.5f)
+							? ImVec4(1.0f, 0.3f, 0.3f, 1.0f)       // 深色：红色
+							: ImVec4(0.83f, 0.18f, 0.13f, 1.0f);   // 浅色：深红
+					}
+					// 向上取整到2位小数
+					const float rounded_time = std::ceil(compile_time * 100.0f) / 100.0f;
+					ImGui::SameLine();
+					ImGui::TextColored(time_color, "耗时:%.2fs", rounded_time);
 				}
 
 				if (ImGui::BeginPopupContextItem("##context"))
@@ -6691,6 +6808,7 @@ void reshade::runtime::draw_technique_editor()
 			s_ime_result.clear();
 		}
 	}
+	ImGui::PopStyleVar();  // 恢复 IndentSpacing
 
 	ImGui::EndDisabled();
 }
