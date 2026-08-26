@@ -2454,8 +2454,9 @@ void reshade::runtime::draw_gui()
 
 		if (show_spinner)
 		{
-			const float progress = (_effects.size() - _reload_remaining_effects) / float(_effects.size());
-
+			const float progress = _effects.size() > 0
+				? std::clamp(static_cast<float>(_effects.size() - _reload_remaining_effects) / static_cast<float>(_effects.size()), 0.0f, 1.0f)
+				: 0.0f;
 			if (!load_logo_texture(_device, _graphics_queue))
 			{
 				imgui::spinner(progress, 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
@@ -2475,7 +2476,10 @@ void reshade::runtime::draw_gui()
 
 			if (_reload_remaining_effects != 0 && _reload_remaining_effects != std::numeric_limits<size_t>::max())
 			{
-				ImGui::ProgressBar((_effects.size() - _reload_remaining_effects) / float(_effects.size()), ImVec2(ImGui::GetContentRegionAvail().x, 0), "");
+				const float pbar_progress = _effects.size() > 0
+					? std::clamp(static_cast<float>(_effects.size() - _reload_remaining_effects) / static_cast<float>(_effects.size()), 0.0f, 1.0f)
+					: 0.0f;
+				ImGui::ProgressBar(pbar_progress, ImVec2(ImGui::GetContentRegionAvail().x, 0), "");
 				ImGui::SameLine(15);
 				ImGui::Text(_(
 					"Compiling (%zu effects remaining) ... "
@@ -3274,7 +3278,9 @@ void reshade::runtime::draw_gui_home()
 
 	if (_reload_remaining_effects != std::numeric_limits<size_t>::max())
 	{
-		const float progress = (_effects.size() - _reload_remaining_effects) / float(_effects.size());
+		const float progress = _effects.size() > 0
+			? std::clamp(static_cast<float>(_effects.size() - _reload_remaining_effects) / static_cast<float>(_effects.size()), 0.0f, 1.0f)
+			: 0.0f;
 		if (!load_logo_texture(_device, _graphics_queue))
 		{
 			imgui::spinner(progress, 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
@@ -3526,10 +3532,10 @@ void reshade::runtime::draw_gui_home()
 				if (t.enabled)
 					enabled_count++;
 			}
-			ImGui::TextDisabled("已启用 %zu / %zu", enabled_count, total_count);
+			ImGui::Text("已启用 %zu / %zu", enabled_count, total_count);
 
 			ImGui::SameLine();
-			ImGui::TextDisabled("|  加载耗时 %.2fs", s_last_load_duration);
+			ImGui::Text("|  加载耗时 %.2fs", s_last_load_duration);
 		}
 
 		if (s_ime_active && !s_ime_is_group_edit) // 组标签编辑时保持其对话框位置，不被搜索框覆盖
@@ -6368,6 +6374,7 @@ void reshade::runtime::draw_technique_editor()
 			{
 				ImGui::BeginDisabled(tech.annotation_as_uint("noedit") != 0);
 
+				const ImVec4 _original_text_color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(tech.enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled));
 
 				// 构建标签
@@ -6399,43 +6406,13 @@ void reshade::runtime::draw_technique_editor()
 					}
 				}
 
-				// 显示编译耗时
-				const std::string effect_filename = effect.source_file.filename().u8string();
-				const auto compile_it = s_effect_compile_times.find(effect_filename);
-				if (compile_it != s_effect_compile_times.end())
-				{
-					const float compile_time = compile_it->second;
-					const ImVec4 &win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
-					const float luminance = win_bg.x * 0.299f + win_bg.y * 0.587f + win_bg.z * 0.114f;
-					const bool is_dark_theme = luminance <= 0.5f;
-
-					ImVec4 time_color;
-					if (compile_time < 0.1f)
-					{
-						time_color = (luminance <= 0.5f)
-							? ImVec4(0.4f, 0.9f, 0.4f, 1.0f)      // 深色：绿色
-							: ImVec4(0.22f, 0.55f, 0.24f, 1.0f);   // 浅色：森林绿
-					}
-					else if (compile_time < 0.5f)
-					{
-						time_color = (luminance <= 0.5f)
-							? ImVec4(0.9f, 0.9f, 0.2f, 1.0f)       // 深色：黄色
-							: ImVec4(0.92f, 0.50f, 0.06f, 1.0f);   // 浅色：暧橙
-					}
-					else
-					{
-						time_color = (luminance <= 0.5f)
-							? ImVec4(1.0f, 0.3f, 0.3f, 1.0f)       // 深色：红色
-							: ImVec4(0.83f, 0.18f, 0.13f, 1.0f);   // 浅色：深红
-					}
-					// 向上取整到2位小数
-					const float rounded_time = std::ceil(compile_time * 100.0f) / 100.0f;
-					ImGui::SameLine();
-					ImGui::TextColored(time_color, "耗时:%.2fs", rounded_time);
-				}
-
 				if (ImGui::BeginPopupContextItem("##context"))
 				{
+					// 恢复未启用着色器右键菜单的正常外观：
+					// 1) 覆盖外层按启用状态设置的 TextDisabled 文本色
+					// 2) 抵消 BeginDisabled 对该作用域整体降低的 Alpha 透明度
+					ImGui::PushStyleColor(ImGuiCol_Text, _original_text_color);
+					ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
 					ImGui::TextUnformatted(tech.name.c_str(), tech.name.c_str() + tech.name.size());
 					ImGui::Separator();
 
@@ -6561,12 +6538,30 @@ void reshade::runtime::draw_technique_editor()
 
 						if (ImGui::Button(hide_label.c_str(), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 						{
-							if (toggle_technique_hidden_annotation(effect.source_file, tech.name))
+							if (is_hidden)
 							{
-								if (is_hidden)
-									s_user_hidden_techs.erase(std::remove(s_user_hidden_techs.begin(), s_user_hidden_techs.end(), tech.name), s_user_hidden_techs.end());
-								else
-									s_user_hidden_techs.push_back(tech.name);
+								// 取消隐藏
+								if (hidden_by_ann)
+								{
+									// 由注释隐藏：修改 .fx 文件中的注释并重载效果
+									if (toggle_technique_hidden_annotation(effect.source_file, tech.name))
+									{
+										std::string effect_name = effect.source_file.filename().u8string();
+										reload_effect_next_frame(effect_name.c_str());
+									}
+								}
+								if (hidden_by_user)
+								{
+									// 由用户隐藏：仅从列表中移除，不修改 .fx 文件
+									s_user_hidden_techs.erase(
+										std::remove(s_user_hidden_techs.begin(), s_user_hidden_techs.end(), tech.name),
+										s_user_hidden_techs.end());
+								}
+							}
+							else
+							{
+								// 隐藏：仅添加到用户隐藏列表，不修改 .fx 文件注释
+								s_user_hidden_techs.push_back(tech.name);
 							}
 							ImGui::CloseCurrentPopup();
 						}
@@ -6680,8 +6675,43 @@ void reshade::runtime::draw_technique_editor()
 							"  多个顶层组:     图形增强>反射;额外\n"
 							"  留空可清除组标签");
 					}
-
+					ImGui::PopStyleVar();
+					ImGui::PopStyleColor();
 					ImGui::EndPopup();
+				}
+
+				// 显示编译耗时
+				const std::string effect_filename = effect.source_file.filename().u8string();
+				const auto compile_it = s_effect_compile_times.find(effect_filename);
+				if (compile_it != s_effect_compile_times.end())
+				{
+					const float compile_time = compile_it->second;
+					const ImVec4 &win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+					const float luminance = win_bg.x * 0.299f + win_bg.y * 0.587f + win_bg.z * 0.114f;
+
+					ImVec4 time_color;
+					if (compile_time < 0.1f)
+					{
+						time_color = (luminance <= 0.5f)
+							? ImVec4(0.4f, 0.9f, 0.4f, 1.0f)      // 深色：绿色
+							: ImVec4(0.22f, 0.55f, 0.24f, 1.0f);   // 浅色：森林绿
+					}
+					else if (compile_time < 0.5f)
+					{
+						time_color = (luminance <= 0.5f)
+							? ImVec4(0.9f, 0.9f, 0.2f, 1.0f)       // 深色：黄色
+							: ImVec4(0.92f, 0.50f, 0.06f, 1.0f);   // 浅色：暧橙
+					}
+					else
+					{
+						time_color = (luminance <= 0.5f)
+							? ImVec4(1.0f, 0.3f, 0.3f, 1.0f)       // 深色：红色
+							: ImVec4(0.83f, 0.18f, 0.13f, 1.0f);   // 浅色：深红
+					}
+					
+					// 向上取整到2位小数 const float rounded_time = std::ceil(compile_time * 100.0f) / 100.0f;
+					ImGui::SameLine();
+					ImGui::TextColored(time_color, "耗时:%.3fs", compile_time);
 				}
 
 				ImGui::PopStyleColor();
