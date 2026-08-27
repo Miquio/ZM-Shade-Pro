@@ -6680,6 +6680,14 @@ void reshade::runtime::draw_technique_editor()
 					ImGui::EndPopup();
 				}
 
+				// 拖拽判断：必须放在任何非交互式控件之前，确保引用的是 Checkbox 而非 TextColored
+				if (ImGui::IsItemActive())
+					_selected_technique = index;
+				if (ImGui::IsItemClicked())
+					_focused_effect = tech.effect_index;
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_RectOnly | ImGuiHoveredFlags_AllowWhenDisabled))
+					hovered_technique_index = index;
+
 				// 显示编译耗时
 				const std::string effect_filename = effect.source_file.filename().u8string();
 				const auto compile_it = s_effect_compile_times.find(effect_filename);
@@ -6728,13 +6736,6 @@ void reshade::runtime::draw_technique_editor()
 					}
 				}
 			}
-
-			if (ImGui::IsItemActive())
-				_selected_technique = index;
-			if (ImGui::IsItemClicked())
-				_focused_effect = tech.effect_index;
-			if (ImGui::IsItemHovered(ImGuiHoveredFlags_RectOnly | ImGuiHoveredFlags_AllowWhenDisabled))
-				hovered_technique_index = index;
 
 			if (tech.toggle_key_data[0] != 0)
 			{
