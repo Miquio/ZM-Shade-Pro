@@ -48,6 +48,7 @@ static bool s_show_hidden = false;       // 显示隐藏的着色器
 static bool s_show_enabled_only = false; // 仅显示启用的着色器
 static std::vector<std::string> s_user_hidden_techs;
 static std::vector<std::string> s_pending_hide_techs; // 仅显示启用模式下，取消勾选后待隐藏的着色器（重载后才隐藏）
+static bool s_show_filename_in_list = false; // 着色器列表是否显示文件名，默认显示
 
 // === 加载耗时计时（独立于 overlay 状态） ===
 static std::chrono::steady_clock::time_point s_reload_start_time;   // 最近一次重载开始时间点
@@ -56,7 +57,6 @@ static bool s_reload_timing_active = false;                         // 是否正
 static float s_last_load_duration = 0.0f;                           // 上次加载耗时（秒）
 static std::unordered_map<std::string, float> s_effect_compile_times; // 效果文件路径 -> 编译耗时(秒)
 static std::vector<bool> s_prev_effect_compiled; // 上一帧各效果的编译状态快照
-static std::unordered_map<std::string, std::chrono::steady_clock::time_point> s_effect_compile_start_times; // 效果文件路径 -> 编译开始时间
 
 // === 组标签编辑状态（独立 IME 通道）===
 static bool s_group_ime_edit_active = false;       // 是否处于组标签编辑模式
@@ -596,7 +596,6 @@ static bool get_font_family_name(const wchar_t *path, wchar_t *out, int out_len)
 	return false;
 }
 
-
 static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
 	if (msg == WM_KEYDOWN)
@@ -939,90 +938,198 @@ static std::string_view get_localized_annotation(T &object, const std::string_vi
 static const ImVec4 COLOR_RED = ImColor(240, 100, 100);
 static const ImVec4 COLOR_YELLOW = ImColor(204, 204, 0);
 
-static bool toggle_technique_hidden_annotation(const std::filesystem::path &source_file, const std::string &tech_name)
+/// <summary>
+/// technique 注释区定位结果，包含文件内容、注释区范围、函数体起始位置。
+/// </summary>
+struct technique_annotation_info {
+	std::string content;      // 完整文件内容
+	size_t ann_start = std::string::npos;  // 注释区 < 的位置
+	size_t ann_end = std::string::npos;    // 注释区 > 的位置
+	size_t body_start = std::string::npos; // 函数体 { 的位置
+	bool has_ann = false;      // 是否存在注释区
+};
+
+/// <summary>
+/// 在 fx 文件中定位 technique 的注释区（<...>）位置。
+/// 返回 false 表示定位失败（文件无法读取、technique 未找到等）。
+/// </summary>
+static bool find_technique_annotation_region(
+	const std::filesystem::path &source_file,
+	const std::string &tech_name,
+	technique_annotation_info &out_info)
 {
-	if (FILE *file = _wfsopen(source_file.c_str(), L"rb", SH_DENYNO))
+	FILE *file = _wfsopen(source_file.c_str(), L"rb", SH_DENYNO);
+	if (!file)
+		return false;
+
+	fseek(file, 0, SEEK_END);
+	const long fsize = ftell(file);
+	fseek(file, 0, SEEK_SET);
+	out_info.content.resize(fsize);
+	fread(out_info.content.data(), 1, fsize, file);
+	fclose(file);
+
+	// 定位 technique 名称
+	const std::string_view tech_keyword = "technique ";
+	size_t search_from = 0;
+	size_t tech_pos = std::string::npos;
+
+	while (true)
 	{
-		fseek(file, 0, SEEK_END);
-		long fsize = ftell(file);
-		fseek(file, 0, SEEK_SET);
-		std::string content(fsize, '\0');
-		fread(content.data(), 1, fsize, file);
-		fclose(file);
+		const size_t pos = out_info.content.find(tech_keyword, search_from);
+		if (pos == std::string::npos)
+			break;
 
-		std::string tech_keyword = "technique ";
-		size_t search_from = 0;
-		size_t tech_pos = std::string::npos;
+		size_t name_start = pos + tech_keyword.size();
+		while (name_start < out_info.content.size() &&
+			   (out_info.content[name_start] == ' ' || out_info.content[name_start] == '\t' ||
+			out_info.content[name_start] == '\n' || out_info.content[name_start] == '\r'))
+			name_start++;
 
-		while (true)
+		if (out_info.content.compare(name_start, tech_name.size(), tech_name) == 0)
 		{
-			size_t pos = content.find(tech_keyword, search_from);
-			if (pos == std::string::npos)
-				break;
-
-			size_t name_start = pos + tech_keyword.size();
-			while (name_start < content.size() && (content[name_start] == ' ' || content[name_start] == '\t' || content[name_start] == '\n' || content[name_start] == '\r'))
-				name_start++;
-
-			if (content.compare(name_start, tech_name.size(), tech_name) == 0)
+			const char next = out_info.content[name_start + tech_name.size()];
+			if (next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '<' || next == '{')
 			{
-				char next = content[name_start + tech_name.size()];
-				if (next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '<' || next == '{')
+				tech_pos = name_start + tech_name.size();
+				break;
+			}
+		}
+		search_from = pos + 1;
+	}
+	if (tech_pos == std::string::npos)
+		return false;
+
+	out_info.body_start = out_info.content.find('{', tech_pos);
+
+	// 从 tech_pos 向后搜索可能的 < 注释区
+	size_t search_pos = tech_pos;
+	while (true)
+	{
+		const size_t cand_start = out_info.content.find('<', search_pos);
+		if (cand_start == std::string::npos)
+			break;
+
+		// 找到对应的 >（排除字符串字面量内部的 >）
+		size_t cand_end = std::string::npos;
+		{
+			size_t gt_search = cand_start + 1;
+			while (true)
+			{
+				const size_t gt_pos = out_info.content.find('>', gt_search);
+				if (gt_pos == std::string::npos)
+					break;
+
+				// 检查此 > 是否在字符串字面量内部
+				bool inside_string = false;
+				for (size_t i = cand_start + 1; i < gt_pos; ++i)
 				{
-					tech_pos = name_start + tech_name.size();
+					if (out_info.content[i] == '"')
+						inside_string = !inside_string;
+				}
+
+				if (!inside_string)
+				{
+					cand_end = gt_pos;
+					break;
+				}
+				gt_search = gt_pos + 1;
+			}
+		}
+		if (cand_end == std::string::npos)
+			break;
+
+		// 注释区必须在 { 之前
+		if (out_info.body_start != std::string::npos && cand_start >= out_info.body_start)
+			break;
+
+		// 验证是合法注释区
+		const char next_char = (cand_start + 1 < out_info.content.size())
+			? out_info.content[cand_start + 1] : '\0';
+		if (next_char == ' ' || next_char == '\t' || next_char == '\n' || next_char == '\r' ||
+			std::isalnum(static_cast<unsigned char>(next_char)) || next_char == '_')
+		{
+			const std::string ann_region = out_info.content.substr(
+				cand_start + 1, cand_end - cand_start - 1);
+			const std::string_view known_annotations[] = {
+				"ui_label", "ui_tooltip", "ui_category", "ui_type", "ui_min", "ui_max",
+				"ui_step", "ui_items", "ui_group", "hidden", "enabled", "perfgraph",
+				"toggle", "nosave", "help", "source", "function", "technique", "pass",
+				"bool", "int", "uint", "float", "string"
+			};
+			bool is_annotation = false;
+			for (const std::string_view &kw : known_annotations)
+			{
+				if (ann_region.find(kw.data()) != std::string::npos)
+				{
+					is_annotation = true;
 					break;
 				}
 			}
-			search_from = pos + 1;
-		}
 
-		if (tech_pos == std::string::npos)
-			return false;
-
-		size_t ann_start = content.find('<', tech_pos);
-		size_t body_start = content.find('{', tech_pos);
-		bool has_ann = (ann_start != std::string::npos && (body_start == std::string::npos || ann_start < body_start));
-
-		if (has_ann)
-		{
-			size_t ann_end = content.find('>', ann_start);
-			if (ann_end == std::string::npos)
-				return false;
-
-			size_t hidden_pos = content.find("hidden", ann_start);
-			if (hidden_pos != std::string::npos && hidden_pos < ann_end)
+			if (is_annotation)
 			{
-				size_t eq_pos = content.find('=', hidden_pos);
-				size_t semi_pos = content.find(';', eq_pos);
-				if (eq_pos != std::string::npos && semi_pos != std::string::npos && semi_pos < ann_end)
-				{
-					std::string val = content.substr(eq_pos + 1, semi_pos - eq_pos - 1);
-					bool current = (val.find("true") != std::string::npos || val.find("1") != std::string::npos);
-					content.replace(eq_pos + 1, semi_pos - eq_pos - 1, current ? "false" : "true");
-				}
-			}
-			else
-			{
-				content.insert(ann_start + 1, "hidden = true;");
+				out_info.ann_start = cand_start;
+				out_info.ann_end = cand_end;
+				out_info.has_ann = true;
+				break;
 			}
 		}
-		else if (body_start != std::string::npos)
+		search_pos = cand_start + 1;
+	}
+
+	return true;
+}
+
+/// <summary>
+/// 将修改后的内容写回 fx 文件。
+/// </summary>
+static bool write_technique_file(const std::filesystem::path &source_file, const std::string &content)
+{
+	if (FILE *wfile = _wfsopen(source_file.c_str(), L"wb", SH_DENYWR))
+	{
+		fwrite(content.data(), 1, content.size(), wfile);
+		fclose(wfile);
+		return true;
+	}
+	return false;
+}
+
+static bool toggle_technique_hidden_annotation(const std::filesystem::path &source_file, const std::string &tech_name)
+{
+	technique_annotation_info info;
+	if (!find_technique_annotation_region(source_file, tech_name, info))
+		return false;
+
+	if (info.has_ann)
+	{
+		const size_t hidden_pos = info.content.find("hidden", info.ann_start);
+		if (hidden_pos != std::string::npos && hidden_pos < info.ann_end)
 		{
-			content.insert(body_start, "<hidden = true;> ");
+			const size_t eq_pos = info.content.find('=', hidden_pos);
+			const size_t semi_pos = info.content.find(';', eq_pos);
+			if (eq_pos != std::string::npos && semi_pos != std::string::npos && semi_pos < info.ann_end)
+			{
+				std::string val = info.content.substr(eq_pos + 1, semi_pos - eq_pos - 1);
+				const bool current = (val.find("true") != std::string::npos || val.find("1") != std::string::npos);
+				info.content.replace(eq_pos + 1, semi_pos - eq_pos - 1, current ? "false" : "true");
+			}
 		}
 		else
 		{
-			return false;
-		}
-
-		if (FILE *wfile = _wfsopen(source_file.c_str(), L"wb", SH_DENYWR))
-		{
-			fwrite(content.data(), 1, content.size(), wfile);
-			fclose(wfile);
-			return true;
+			info.content.insert(info.ann_start + 1, "hidden = true;");
 		}
 	}
-	return false;
+	else if (info.body_start != std::string::npos)
+	{
+		info.content.insert(info.body_start, "<hidden = true;> ");
+	}
+	else
+	{
+		return false;
+	}
+
+	return write_technique_file(source_file, info.content);
 }
 
 /// <summary>
@@ -1086,287 +1193,128 @@ static bool is_valid_ui_group(const std::string &value)
 /// <returns>true 表示文件修改成功，false 表示定位失败或写入失败。</returns>
 static bool set_technique_ui_group_annotation(const std::filesystem::path &source_file, const std::string &tech_name, const std::string &group_value)
 {
-	if (FILE *file = _wfsopen(source_file.c_str(), L"rb", SH_DENYNO))
+	technique_annotation_info info;
+	if (!find_technique_annotation_region(source_file, tech_name, info))
+		return false;
+
+	if (info.has_ann)
 	{
-		fseek(file, 0, SEEK_END);
-		long fsize = ftell(file);
-		fseek(file, 0, SEEK_SET);
-		std::string content(fsize, '\0');
-		fread(content.data(), 1, fsize, file);
-		fclose(file);
-
-		// 定位 technique 名称（与 toggle_technique_hidden_annotation 一致）
-		std::string tech_keyword = "technique ";
-		size_t search_from = 0;
-		size_t tech_pos = std::string::npos;
-		while (true)
+		// 查找已有的 ui_group 参数
+		const size_t group_pos = info.content.find("ui_group", info.ann_start);
+		if (group_pos != std::string::npos && group_pos < info.ann_end)
 		{
-			size_t pos = content.find(tech_keyword, search_from);
-			if (pos == std::string::npos)
-				break;
-			size_t name_start = pos + tech_keyword.size();
-			while (name_start < content.size() && (content[name_start] == ' ' || content[name_start] == '\t' || content[name_start] == '\n' || content[name_start] == '\r'))
-				name_start++;
-			if (content.compare(name_start, tech_name.size(), tech_name) == 0)
+			if (group_value.empty())
 			{
-				const char next = content[name_start + tech_name.size()];
-				if (next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '<' || next == '{')
+				// 删除整个参数
+				size_t param_beg = group_pos;
+				size_t type_start = group_pos;
+				while (type_start > info.ann_start &&
+					(info.content[type_start - 1] == ' ' || info.content[type_start - 1] == '\t'))
+					type_start--;
+				while (type_start > info.ann_start &&
+					(std::isalnum(static_cast<unsigned char>(info.content[type_start - 1])) || info.content[type_start - 1] == '_'))
+					type_start--;
+				const std::string type_keyword = info.content.substr(type_start, group_pos - type_start);
+				if (type_keyword.find("string") != std::string::npos ||
+					type_keyword.find("bool") != std::string::npos ||
+					type_keyword.find("int") != std::string::npos ||
+					type_keyword.find("float") != std::string::npos ||
+					type_keyword.find("uint") != std::string::npos)
+					param_beg = type_start;
+
+				while (param_beg > info.ann_start + 1 &&
+					(info.content[param_beg - 1] == ' ' || info.content[param_beg - 1] == '\t'))
+					param_beg--;
+
+				// 找到参数末尾的分号，跳过字符串值内部的 ;
+				size_t semi = std::string::npos;
 				{
-					tech_pos = name_start + tech_name.size();
-					break;
+					size_t semi_search = group_pos;
+					while (true)
+					{
+						const size_t cand_semi = info.content.find(';', semi_search);
+						if (cand_semi == std::string::npos || cand_semi >= info.ann_end)
+							break;
+						bool inside_string = false;
+						for (size_t i = group_pos; i < cand_semi; ++i)
+							if (info.content[i] == '"')
+								inside_string = !inside_string;
+						if (!inside_string) { semi = cand_semi; break; }
+						semi_search = cand_semi + 1;
+					}
+				}
+				if (semi == std::string::npos)
+					return false;
+
+				info.content.erase(param_beg, semi - param_beg + 1);
+				// 若注释区因此变空，清理空 <>
+				const size_t new_ann_end = info.content.find('>', info.ann_start);
+				if (new_ann_end != std::string::npos)
+				{
+					const std::string inner = info.content.substr(info.ann_start + 1, new_ann_end - info.ann_start - 1);
+					if (inner.find_first_not_of(" \t\r\n") == std::string::npos)
+						info.content.erase(info.ann_start, new_ann_end - info.ann_start + 1);
 				}
 			}
-			search_from = pos + 1;
+			else
+			{
+				// 替换已有 ui_group 的值
+				const size_t eq = info.content.find('=', group_pos);
+				if (eq == std::string::npos || eq >= info.ann_end)
+					return false;
+
+				size_t semi = std::string::npos;
+				{
+					size_t semi_search = eq + 1;
+					while (true)
+					{
+						const size_t cand_semi = info.content.find(';', semi_search);
+						if (cand_semi == std::string::npos || cand_semi >= info.ann_end)
+							break;
+						bool inside_string = false;
+						for (size_t i = eq + 1; i < cand_semi; ++i)
+							if (info.content[i] == '"')
+								inside_string = !inside_string;
+						if (!inside_string) { semi = cand_semi; break; }
+						semi_search = cand_semi + 1;
+					}
+				}
+				if (semi == std::string::npos)
+					return false;
+
+				info.content.replace(eq + 1, semi - eq - 1, " \"" + group_value + "\"");
+			}
 		}
-		if (tech_pos == std::string::npos)
-			return false;
-
-		// 查找 technique 的注释区（<...>）和函数体（{...}）
-		// 注释区必须满足：< 之后紧跟空白符或字母，且 > 在 { 之前
-		const size_t body_start = content.find('{', tech_pos);
-		size_t ann_start = std::string::npos;
-		size_t ann_end = std::string::npos;
-		bool has_ann = false;
-
-		// 从 tech_pos 向后搜索可能的 < 注释区
-		size_t search_pos = tech_pos;
-		while (true)
+		else if (!group_value.empty())
 		{
-			size_t cand_start = content.find('<', search_pos);
-			if (cand_start == std::string::npos)
-				break;
-
-			// 找到对应的 >（排除字符串字面量内部的 >）
-			size_t cand_end = std::string::npos;
+			// 无 ui_group：优先插入到 ui_label 之后，否则插入到注释区开头
+			const std::string insert_entry = " string ui_group = \"" + group_value + "\";";
+			const size_t label_pos = info.content.find("ui_label", info.ann_start);
+			if (label_pos != std::string::npos && label_pos < info.ann_end)
 			{
-				size_t gt_search = cand_start + 1;
-				while (true)
-				{
-					size_t gt_pos = content.find('>', gt_search);
-					if (gt_pos == std::string::npos)
-						break;
-
-					// 检查此 > 是否在字符串字面量内部（统计 < 和 > 之间 " 的奇偶性）
-					bool inside_string = false;
-					for (size_t i = cand_start + 1; i < gt_pos; ++i)
-					{
-						if (content[i] == '"')
-							inside_string = !inside_string;
-					}
-
-					if (!inside_string)
-					{
-						cand_end = gt_pos;
-						break;
-					}
-
-					// 此 > 在字符串内部，继续向后搜索
-					gt_search = gt_pos + 1;
-				}
-			}
-			if (cand_end == std::string::npos)
-				break;
-
-			// 注释区必须在 { 之前（如果存在 {）
-			if (body_start != std::string::npos && cand_start >= body_start)
-				break;
-
-			// 检查 < 后面是否紧跟合法注释内容（空白符、字母、数字、下划线）
-			// 排除掉 < 出现在比较表达式或模板中的情况
-			const char next_char = (cand_start + 1 < content.size()) ? content[cand_start + 1] : '\0';
-			if (next_char == ' ' || next_char == '\t' || next_char == '\n' || next_char == '\r' ||
-				std::isalnum(static_cast<unsigned char>(next_char)) || next_char == '_')
-			{
-				// 在候选区间内查找已知的注释参数名，确认是真正的注释区
-				const std::string ann_region = content.substr(cand_start + 1, cand_end - cand_start - 1);
-				const std::string_view known_annotations[] = {
-					"ui_label", "ui_tooltip", "ui_category", "ui_type", "ui_min", "ui_max",
-					"ui_step", "ui_items", "ui_group", "hidden", "enabled", "perfgraph",
-					"toggle", "nosave", "help", "source", "function", "technique", "pass",
-					"bool", "int", "uint", "float", "string"
-				};
-				bool is_annotation = false;
-				for (const std::string_view &kw : known_annotations)
-				{
-					if (ann_region.find(kw.data()) != std::string::npos)
-					{
-						is_annotation = true;
-						break;
-					}
-				}
-
-				if (is_annotation)
-				{
-					ann_start = cand_start;
-					ann_end = cand_end;
-					has_ann = true;
-					break;
-				}
-			}
-
-			// 继续向后搜索
-			search_pos = cand_start + 1;
-		}
-
-		if (has_ann)
-		{
-			// ann_end 已由外层搜索循环赋值，无需重复查找
-			if (ann_end == std::string::npos)
-				return false;
-
-			// 查找已有的 ui_group 参数
-			size_t group_pos = content.find("ui_group", ann_start);
-			if (group_pos != std::string::npos && group_pos < ann_end)
-			{
-				if (group_value.empty())
-				{
-					// 删除整个参数：向前包含类型关键字（string/bool/int/float/uint），向后到分号
-					size_t param_beg = group_pos;
-					size_t type_start = group_pos;
-					// 向后搜索类型关键字时，跳过空格和制表符
-					while (type_start > ann_start &&
-						(content[type_start - 1] == ' ' || content[type_start - 1] == '	'))
-						type_start--;
-					while (type_start > ann_start &&
-						(std::isalnum(static_cast<unsigned char>(content[type_start - 1])) || content[type_start - 1] == '_'))
-						type_start--;
-					const std::string type_keyword = content.substr(type_start, group_pos - type_start);
-					// 清理从类型关键字开始到分号结束的全部内容（含类型关键字前后的空格）
-					// 使用 find 而非 == 匹配，避免 type_keyword 包含尾部空格时匹配失败
-					if (type_keyword.find("string") != std::string::npos ||
-						type_keyword.find("bool") != std::string::npos ||
-						type_keyword.find("int") != std::string::npos ||
-						type_keyword.find("float") != std::string::npos ||
-						type_keyword.find("uint") != std::string::npos)
-						param_beg = type_start;
-					else
-						param_beg = group_pos;
-
-					// 向前回退空格，确保删除干净
-					while (param_beg > ann_start + 1 &&
-						(content[param_beg - 1] == ' ' || content[param_beg - 1] == '	'))
-						param_beg--;
-
-					// 找到参数末尾的分号，跳过字符串值内部的 ;
-					size_t semi = std::string::npos;
-					{
-						size_t semi_search = group_pos;
-						while (true)
-						{
-							size_t cand_semi = content.find(';', semi_search);
-							if (cand_semi == std::string::npos || cand_semi >= ann_end)
-								break;
-
-							bool inside_string = false;
-							for (size_t i = group_pos; i < cand_semi; ++i)
-							{
-								if (content[i] == '"')
-									inside_string = !inside_string;
-							}
-
-							if (!inside_string)
-							{
-								semi = cand_semi;
-								break;
-							}
-
-							semi_search = cand_semi + 1;
-						}
-					}
-
-					if (semi == std::string::npos)
-						return false;
-
-					content.erase(param_beg, semi - param_beg + 1);
-					// 若注释区因此变为空，清理空 < >
-					const size_t new_ann_end = content.find('>', ann_start);
-					if (new_ann_end != std::string::npos)
-					{
-						const std::string inner = content.substr(ann_start + 1, new_ann_end - ann_start - 1);
-						if (inner.find_first_not_of(" \t\r\n") == std::string::npos)
-							content.erase(ann_start, new_ann_end - ann_start + 1);
-					}
-				}
+				const size_t label_semi = info.content.find(';', label_pos);
+				if (label_semi != std::string::npos && label_semi < info.ann_end)
+					info.content.insert(label_semi + 1, insert_entry);
 				else
-				{
-					// 替换已有 ui_group 的值
-					const size_t eq = content.find('=', group_pos);
-					if (eq == std::string::npos || eq >= ann_end)
-						return false;
-
-					// 找到参数末尾的分号，跳过字符串值内部的 ;
-					size_t semi = std::string::npos;
-					{
-						size_t semi_search = eq + 1;
-						while (true)
-						{
-							size_t cand_semi = content.find(';', semi_search);
-							if (cand_semi == std::string::npos || cand_semi >= ann_end)
-								break;
-
-							// 检查此 ; 是否在字符串字面量内部（统计 = 和 ; 之间 " 的奇偶性）
-							bool inside_string = false;
-							for (size_t i = eq + 1; i < cand_semi; ++i)
-							{
-								if (content[i] == '"')
-									inside_string = !inside_string;
-							}
-
-							if (!inside_string)
-							{
-								semi = cand_semi;
-								break;
-							}
-
-							// 此 ; 在字符串内部，继续向后搜索
-							semi_search = cand_semi + 1;
-						}
-					}
-
-					if (semi == std::string::npos)
-						return false;
-
-					content.replace(eq + 1, semi - eq - 1, " \"" + group_value + "\"");
-				}
+					info.content.insert(info.ann_start + 1, insert_entry);
 			}
-			else if (!group_value.empty())
+			else
 			{
-				// 无 ui_group：优先插入到 ui_label 之后，否则插入到注释区开头
-				const std::string insert_entry = " string ui_group = \"" + group_value + "\";";
-				const size_t label_pos = content.find("ui_label", ann_start);
-				if (label_pos != std::string::npos && label_pos < ann_end)
-				{
-					const size_t label_semi = content.find(';', label_pos);
-					if (label_semi != std::string::npos && label_semi < ann_end)
-						content.insert(label_semi + 1, insert_entry);
-					else
-						content.insert(ann_start + 1, insert_entry);
-				}
-				else
-				{
-					content.insert(ann_start + 1, insert_entry);
-				}
+				info.content.insert(info.ann_start + 1, insert_entry);
 			}
-			// group_value 为空且无已有 ui_group：无需修改
 		}
-		else if (!group_value.empty() && body_start != std::string::npos)
-		{
-			// 无注释区：创建新的注释块
-			content.insert(body_start, "<string ui_group = \"" + group_value + "\";> ");
-		}
-		else
-		{
-			return true; // 无注释区且值为空，无需修改
-		}
-
-		if (FILE *wfile = _wfsopen(source_file.c_str(), L"wb", SH_DENYWR))
-		{
-			fwrite(content.data(), 1, content.size(), wfile);
-			fclose(wfile);
-			return true;
-		}
+		// group_value 为空且无已有 ui_group：无需修改
 	}
-	return false;
+	else if (!group_value.empty() && info.body_start != std::string::npos)
+	{
+		info.content.insert(info.body_start, "<string ui_group = \"" + group_value + "\";> ");
+	}
+	else
+	{
+		return true; // 无注释区且值为空，无需修改
+	}
+
+	return write_technique_file(source_file, info.content);
 }
 
 void reshade::runtime::init_gui()
@@ -1597,6 +1545,11 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 		s_show_enabled_only = show_enabled_only != 0;
 	}
 	{
+		int show_filename = s_show_filename_in_list ? 1 : 0;
+		config.get("OVERLAY", "ShowFilenameInList", show_filename);
+		s_show_filename_in_list = show_filename != 0;
+	}
+	{
 		int effects_grouping_enabled = _effects_grouping_enabled ? 1 : 0;
 		config.get("OVERLAY", "EffectGroupingEnabled", effects_grouping_enabled);
 		_effects_grouping_enabled = effects_grouping_enabled != 0;
@@ -1707,6 +1660,7 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("OVERLAY", "GroupMode", _effects_group_expand_mode_cache);
 	config.set("OVERLAY", "ShowHidden", s_show_hidden ? 1 : 0);
 	config.set("OVERLAY", "ShowEnabledOnly", s_show_enabled_only ? 1 : 0);
+	config.set("OVERLAY", "ShowFilenameInList", s_show_filename_in_list ? 1 : 0);
 	config.set("OVERLAY", "AutoSavePreset", _auto_save_preset);
 	config.set("OVERLAY", "ShowPresetTransitionMessage", _show_preset_transition_message);
 
@@ -3963,7 +3917,11 @@ void reshade::runtime::draw_gui_settings()
 		modified |= ImGui::Checkbox(_("Show preset transition message"), &_show_preset_transition_message);
 		ImGui::EndDisabled();
 		if (_preset_transition_duration == 0 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
-			ImGui::SetTooltip(_("Preset transition duration has to be non-zero for the preset transition message to show up."));
+			ImGui::SetTooltip("取消勾选时，列表仅显示效果名称，文件名可通过右键菜单查看。");
+
+		modified |= ImGui::Checkbox("显示效果的文件名", &s_show_filename_in_list);
+		ImGui::SetItemTooltip(_("When disabled, only the effect name is shown in the list. "
+			"The filename is still visible in the right-click context menu."));
 
 		if (_effect_load_skipping)
 			modified |= ImGui::Checkbox(_("Show \"Force load all effects\" button"), &_show_force_load_effects_button);
@@ -6381,7 +6339,8 @@ void reshade::runtime::draw_technique_editor()
 				std::string label(get_localized_annotation(tech, "ui_label", _current_language));
 				if (label.empty())
 					label = tech.name;
-				label += " [" + effect.source_file.filename().u8string() + ']';
+				if (s_show_filename_in_list)
+					label += " [" + effect.source_file.filename().u8string() + ']';
 				if (hidden_by_ann || hidden_by_user)
 					label += " [隐藏]";
 
@@ -6414,6 +6373,9 @@ void reshade::runtime::draw_technique_editor()
 					ImGui::PushStyleColor(ImGuiCol_Text, _original_text_color);
 					ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
 					ImGui::TextUnformatted(tech.name.c_str(), tech.name.c_str() + tech.name.size());
+					// 在右键菜单中显示文件名
+					ImGui::TextDisabled("[%s]", effect.source_file.filename().u8string().c_str());
+
 					ImGui::Separator();
 
 					ImGui::SetNextItemWidth(18.0f * ImGui::GetFontSize());
@@ -6688,6 +6650,16 @@ void reshade::runtime::draw_technique_editor()
 				if (ImGui::IsItemHovered(ImGuiHoveredFlags_RectOnly | ImGuiHoveredFlags_AllowWhenDisabled))
 					hovered_technique_index = index;
 
+				if (const std::string_view tooltip = get_localized_annotation(tech, "ui_tooltip", _current_language);
+					!tooltip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+				{
+					if (ImGui::BeginTooltip())
+					{
+						ImGui::TextUnformatted(tooltip.data(), tooltip.data() + tooltip.size());
+						ImGui::EndTooltip();
+					}
+				}
+
 				// 显示编译耗时
 				const std::string effect_filename = effect.source_file.filename().u8string();
 				const auto compile_it = s_effect_compile_times.find(effect_filename);
@@ -6726,16 +6698,7 @@ void reshade::runtime::draw_technique_editor()
 
 				ImGui::EndDisabled();
 
-				if (const std::string_view tooltip = get_localized_annotation(tech, "ui_tooltip", _current_language);
-					!tooltip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
-				{
-					if (ImGui::BeginTooltip())
-					{
-						ImGui::TextUnformatted(tooltip.data(), tooltip.data() + tooltip.size());
-						ImGui::EndTooltip();
-					}
-				}
-			}
+    			}
 
 			if (tech.toggle_key_data[0] != 0)
 			{
