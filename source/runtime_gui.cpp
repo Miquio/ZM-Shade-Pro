@@ -1282,7 +1282,8 @@ static bool set_technique_ui_group_annotation(const std::filesystem::path &sourc
 				if (semi == std::string::npos)
 					return false;
 
-				info.content.replace(eq + 1, semi - eq - 1, " \"" + group_value + "\"");
+				const std::string replacement = " \"" + group_value + "\"";
+				info.content.replace(eq + 1, semi - eq - 1, replacement);
 			}
 		}
 		else if (!group_value.empty())
@@ -3917,11 +3918,10 @@ void reshade::runtime::draw_gui_settings()
 		modified |= ImGui::Checkbox(_("Show preset transition message"), &_show_preset_transition_message);
 		ImGui::EndDisabled();
 		if (_preset_transition_duration == 0 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
-			ImGui::SetTooltip("取消勾选时，列表仅显示效果名称，文件名可通过右键菜单查看。");
+			ImGui::SetTooltip(_("Preset transition duration has to be non-zero for the preset transition message to show up."));
 
 		modified |= ImGui::Checkbox("显示效果的文件名", &s_show_filename_in_list);
-		ImGui::SetItemTooltip(_("When disabled, only the effect name is shown in the list. "
-			"The filename is still visible in the right-click context menu."));
+		ImGui::SetItemTooltip("取消勾选时，列表仅显示效果名称，文件名可通过右键菜单查看。");
 
 		if (_effect_load_skipping)
 			modified |= ImGui::Checkbox(_("Show \"Force load all effects\" button"), &_show_force_load_effects_button);
@@ -5832,6 +5832,15 @@ void reshade::runtime::draw_technique_editor()
 
 	ImGui::BeginDisabled(_is_in_preset_transition);
 
+	// 卡片背景批量绘制收集
+	struct card_bg_rect {
+		ImVec2 min;
+		ImVec2 max;
+		bool hovered;
+	};
+	static std::vector<card_bg_rect> s_card_bg_rects;
+	s_card_bg_rects.clear();
+
 	if (!_last_reload_successful)
 	{
 		// Add fake items at the top for effects that failed to compile
@@ -6335,14 +6344,23 @@ void reshade::runtime::draw_technique_editor()
 				const ImVec4 _original_text_color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(tech.enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled));
 
-				// 构建标签
+				// 计算最终长度，预分配缓冲区避免多次重分配
 				std::string label(get_localized_annotation(tech, "ui_label", _current_language));
 				if (label.empty())
 					label = tech.name;
+
 				if (s_show_filename_in_list)
-					label += " [" + effect.source_file.filename().u8string() + ']';
+				{
+					const std::string filename_str = effect.source_file.filename().u8string();
+					const size_t extra = (hidden_by_ann || hidden_by_user) ? 4 + filename_str.size() + 5 : 2 + filename_str.size() + 1;
+					label.reserve(label.size() + extra);
+					label += " [";
+					label += filename_str;
+					label += ']';
+				}
 				if (hidden_by_ann || hidden_by_user)
 					label += " [隐藏]";
+
 
 				// 复选框
 				if (bool status = tech.enabled;
@@ -6466,7 +6484,13 @@ void reshade::runtime::draw_technique_editor()
 					{
 						std::string show_compiled_label = _("Show compiled results");
 						if (effect.permutations.size() > 1)
-							show_compiled_label += " (" + std::to_string(permutation_index) + ")";
+						{
+							constexpr size_t max_digits = 3;
+							show_compiled_label.reserve(show_compiled_label.size() + max_digits + 3);
+							show_compiled_label += " (";
+							show_compiled_label += std::to_string(permutation_index);
+							show_compiled_label += ')';
+						}
 
 						if (!effect.permutations[permutation_index].generated_code.empty() &&
 							imgui::popup_button(show_compiled_label.c_str(), 18.0f * ImGui::GetFontSize()))
@@ -6496,9 +6520,9 @@ void reshade::runtime::draw_technique_editor()
 					// 隐藏/取消隐藏该着色器
 					{
 						bool is_hidden = hidden_by_ann || hidden_by_user;
-						std::string hide_label = is_hidden ? "取消隐藏此着色器" : "隐藏此着色器";
-
-						if (ImGui::Button(hide_label.c_str(), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
+						if (ImGui::Button(
+							is_hidden ? "取消隐藏此着色器" : "隐藏此着色器",
+							ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 						{
 							if (is_hidden)
 							{
@@ -6508,8 +6532,7 @@ void reshade::runtime::draw_technique_editor()
 									// 由注释隐藏：修改 .fx 文件中的注释并重载效果
 									if (toggle_technique_hidden_annotation(effect.source_file, tech.name))
 									{
-										std::string effect_name = effect.source_file.filename().u8string();
-										reload_effect_next_frame(effect_name.c_str());
+										reload_effect_next_frame(effect.source_file.filename().u8string().c_str());
 									}
 								}
 								if (hidden_by_user)
@@ -6566,8 +6589,7 @@ void reshade::runtime::draw_technique_editor()
 												s_scroll_to_tech_name = s_group_ime_tech;  // 记录具体着色器名称
 
 												// 延迟重载效果
-												std::string effect_name = _effects[ei].source_file.filename().u8string();
-												reload_effect_next_frame(effect_name.c_str());
+												reload_effect_next_frame(_effects[ei].source_file.filename().u8string().c_str());
 												break;
 											}
 										}
@@ -6588,44 +6610,77 @@ void reshade::runtime::draw_technique_editor()
 							ImGui::CloseCurrentPopup();
 						}
 
-						std::string group_str = std::string(
-							get_localized_annotation(tech, "ui_group", _current_language));
-
-						const std::string btn_label = group_str.empty()
-							? "组标签:(无)"
-							: "组标签:" + group_str;
+						std::string group_str(get_localized_annotation(tech, "ui_group", _current_language));
 
 						const float btn_w = 18.0f * ImGui::GetFontSize();
 
-						if (ImGui::Button(btn_label.c_str(), ImVec2(btn_w, 0)))
+						if (group_str.empty())
 						{
-							if (!s_ime_active)
+							if (ImGui::Button("组标签:(无)", ImVec2(btn_w, 0)))
 							{
-								s_group_ime_edit_active = true;
-								s_group_ime_tech = tech.name;
-								s_group_ime_source = effect.source_file;
+								if (!s_ime_active)
+								{
+									s_group_ime_edit_active = true;
+									s_group_ime_tech = tech.name;
+									s_group_ime_source = effect.source_file;
 
-								// 用按钮矩形位置定位 IME 窗口，使其覆盖在按钮上
-								const ImVec2 btn_min = ImGui::GetItemRectMin();
-								HWND game_hwnd = static_cast<HWND>(get_hwnd());
-								POINT pt = { (LONG)btn_min.x, (LONG)btn_min.y };
-								ClientToScreen(game_hwnd, &pt);
+									// 用按钮矩形位置定位 IME 窗口，使其覆盖在按钮上
+									const ImVec2 btn_min = ImGui::GetItemRectMin();
+									HWND game_hwnd = static_cast<HWND>(get_hwnd());
+									POINT pt = { (LONG)btn_min.x, (LONG)btn_min.y };
+									ClientToScreen(game_hwnd, &pt);
 
-								std::wstring font_path = !_font_path.empty()
-									? _font_path.wstring()
-									: (!_default_font_path.empty()
-										? _default_font_path.wstring()
-										: L"");
+									std::wstring font_path = !_font_path.empty()
+										? _font_path.wstring()
+										: (!_default_font_path.empty()
+											? _default_font_path.wstring()
+											: L"");
 
-								open_ime_input_dialog(
-									group_str.c_str(),
-									pt.x, pt.y,
-									(int)btn_w,
-									(int)ImGui::GetFrameHeight(),
-									font_path.empty() ? nullptr : font_path.c_str(),
-									(int)(_font_size * _imgui_context->Style.FontScaleMain));
+									open_ime_input_dialog(
+										group_str.c_str(),
+										pt.x, pt.y,
+										(int)btn_w,
+										(int)ImGui::GetFrameHeight(),
+										font_path.empty() ? nullptr : font_path.c_str(),
+										(int)(_font_size * _imgui_context->Style.FontScaleMain));
 
-								// 不关闭右键菜单：IME 窗口为独立顶层窗口，覆盖在按钮之上
+									// 不关闭右键菜单：IME 窗口为独立顶层窗口，覆盖在按钮之上
+								}
+							}
+						}
+						else
+						{
+							const std::string btn_label = "组标签:" + group_str;
+							if (ImGui::Button(btn_label.c_str(), ImVec2(btn_w, 0)))
+							{
+								if (!s_ime_active)
+								{
+									s_group_ime_edit_active = true;
+									s_group_ime_tech = tech.name;
+									s_group_ime_source = effect.source_file;
+
+									// 用按钮矩形位置定位 IME 窗口，使其覆盖在按钮上
+									const ImVec2 btn_min = ImGui::GetItemRectMin();
+									HWND game_hwnd = static_cast<HWND>(get_hwnd());
+									POINT pt = { (LONG)btn_min.x, (LONG)btn_min.y };
+									ClientToScreen(game_hwnd, &pt);
+
+									std::wstring font_path = !_font_path.empty()
+										? _font_path.wstring()
+										: (!_default_font_path.empty()
+											? _default_font_path.wstring()
+											: L"");
+
+									open_ime_input_dialog(
+										group_str.c_str(),
+										pt.x, pt.y,
+										(int)btn_w,
+										(int)ImGui::GetFrameHeight(),
+										font_path.empty() ? nullptr : font_path.c_str(),
+										(int)(_font_size * _imgui_context->Style.FontScaleMain));
+
+									// 不关闭右键菜单：IME 窗口为独立顶层窗口，覆盖在按钮之上
+								}
 							}
 						}
 
@@ -6650,6 +6705,8 @@ void reshade::runtime::draw_technique_editor()
 				if (ImGui::IsItemHovered(ImGuiHoveredFlags_RectOnly | ImGuiHoveredFlags_AllowWhenDisabled))
 					hovered_technique_index = index;
 
+				// 搜索关键词高亮：保存复选框位置（编译耗时 TextColored 会改变 LastItem）
+				const ImVec2 checkbox_item_min = ImGui::GetItemRectMin();
 				if (const std::string_view tooltip = get_localized_annotation(tech, "ui_tooltip", _current_language);
 					!tooltip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
 				{
@@ -6661,9 +6718,9 @@ void reshade::runtime::draw_technique_editor()
 				}
 
 				// 显示编译耗时
-				const std::string effect_filename = effect.source_file.filename().u8string();
-				const auto compile_it = s_effect_compile_times.find(effect_filename);
-				if (compile_it != s_effect_compile_times.end())
+				if (const auto compile_it = s_effect_compile_times.find(
+					effect.source_file.filename().u8string());
+					compile_it != s_effect_compile_times.end())
 				{
 					const float compile_time = compile_it->second;
 					const ImVec4 &win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
@@ -6696,6 +6753,43 @@ void reshade::runtime::draw_technique_editor()
 
 				ImGui::PopStyleColor();
 
+				// 搜索关键词高亮
+				if (_effect_filter[0] != '\0')
+				{
+					const std::string_view filter_view(_effect_filter);
+					const std::string_view label_view(label);
+
+					auto it = std::search(label_view.begin(), label_view.end(),
+						filter_view.begin(), filter_view.end(),
+						[](char c1, char c2) {
+											return std::tolower(static_cast<unsigned char>(c1)) ==
+												std::tolower(static_cast<unsigned char>(c2));
+						});
+
+					if (it != label_view.end())
+					{
+						const size_t match_pos = std::distance(label_view.begin(), it);
+						const size_t match_len = filter_view.size();
+
+						const float text_offset_x = ImGui::GetStyle().FramePadding.x +
+							ImGui::GetFrameHeight() +
+							ImGui::GetStyle().ItemInnerSpacing.x;
+
+						const float before_width = ImGui::CalcTextSize(label_view.data(), label_view.data() + match_pos).x;
+						const float match_width = ImGui::CalcTextSize(label_view.data() + match_pos, label_view.data() + match_pos + match_len).x;
+
+						const ImVec2 highlight_min(
+							checkbox_item_min.x + text_offset_x + before_width,
+							checkbox_item_min.y);
+						const ImVec2 highlight_max(
+							highlight_min.x + match_width,
+							checkbox_item_min.y + ImGui::GetTextLineHeight());
+
+						ImDrawList *dl = ImGui::GetWindowDrawList();
+						dl->AddRectFilled(highlight_min, highlight_max, IM_COL32(255, 200, 0, 55));
+					}
+				}
+
 				ImGui::EndDisabled();
 
     			}
@@ -6709,20 +6803,13 @@ void reshade::runtime::draw_technique_editor()
 			if (draw_border)
 				ImGui::Separator();
 
-			// 绘制卡片背景
+			// 收集卡片背景信息（批量绘制）
 			{
-				ImDrawList *dl = ImGui::GetWindowDrawList();
 				float w = ImGui::GetContentRegionAvail().x;
-				ImVec2 bg_min(card_pos.x - 2, card_pos.y - 2);
-				ImVec2 bg_max(card_pos.x + w, card_pos.y + card_h);
-
-				bool hovered = ImGui::IsMouseHoveringRect(bg_min, bg_max);
-				ImVec4 win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
-				float luminance = win_bg.x * 0.299f + win_bg.y * 0.587f + win_bg.z * 0.114f;
-				ImU32 bg_color = (luminance > 0.5f)
-					? (hovered ? IM_COL32(0, 0, 0, 12) : IM_COL32(0, 0, 0, 6))
-					: (hovered ? IM_COL32(255, 255, 255, 12) : IM_COL32(255, 255, 255, 6));
-				dl->AddRectFilled(bg_min, bg_max, bg_color, 4.0f);
+				const ImVec2 bg_min(card_pos.x - 2, card_pos.y - 2);
+				const ImVec2 bg_max(card_pos.x + w, card_pos.y + card_h);
+				const bool hovered = ImGui::IsMouseHoveringRect(bg_min, bg_max);
+				s_card_bg_rects.push_back({ bg_min, bg_max, hovered });
 			}
 
 			ImGui::PopID();
@@ -6789,6 +6876,35 @@ void reshade::runtime::draw_technique_editor()
 	else
 	{
 		_selected_technique = std::numeric_limits<size_t>::max();
+	}
+
+	// 批量绘制卡片背景
+	if (!s_card_bg_rects.empty())
+	{
+		ImDrawList *dl = ImGui::GetWindowDrawList();
+		const ImVec4 win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+		const float luminance = win_bg.x * 0.299f + win_bg.y * 0.587f + win_bg.z * 0.114f;
+		const bool is_light = luminance > 0.5f;
+
+		// 预计算两种颜色（避免逐项计算 luminance 和颜色）
+		const ImU32 col_normal = is_light
+			? IM_COL32(0, 0, 0, 6)
+			: IM_COL32(255, 255, 255, 6);
+		const ImU32 col_hovered = is_light
+			? IM_COL32(0, 0, 0, 12)
+			: IM_COL32(255, 255, 255, 12);
+
+		// 先绘制非悬停卡片（颜色相同，合并为同一个 ImDrawCmd）
+		for (const auto &bg : s_card_bg_rects)
+			if (!bg.hovered)
+				dl->AddRectFilled(bg.min, bg.max, col_normal, 4.0f);
+
+		// 再绘制悬停卡片（颜色相同，合并为同一个 ImDrawCmd）
+		for (const auto &bg : s_card_bg_rects)
+			if (bg.hovered)
+				dl->AddRectFilled(bg.min, bg.max, col_hovered, 4.0f);
+
+		s_card_bg_rects.clear();
 	}
 
 	// 在 draw_technique_editor 的末尾添加
