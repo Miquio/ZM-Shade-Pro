@@ -22,19 +22,19 @@ BEGIN
     BEGIN
         BLOCK "040004b0"
         BEGIN
-            VALUE "CompanyName", "crosire"
+            VALUE "CompanyName", "Qichee"
             VALUE "FileVersion", VERSION_STRING_FILE
-            VALUE "ProductName", "ReShade"
+            VALUE "ProductName", "ZM Shade Pro"
             VALUE "ProductVersion", VERSION_STRING_PRODUCT
             VALUE "LegalCopyright", "Copyright © 2014. All rights reserved."
 #ifdef RESHADE_FXC
             VALUE "FileDescription", "ReShade FX compiler"
 #else
     #ifndef _WIN64
-            VALUE "FileDescription", "crosire's ReShade post-processing injector for 32-bit"
+            VALUE "FileDescription", "ZM Shade Pro是基于ReShade的魔改版，围绕效果管理与游戏交互进行了功能增强与 UI 重构，并补齐了中文输入功能"
             VALUE "OriginalFilename", "ReShade32.dll"
     #else
-            VALUE "FileDescription", "crosire's ReShade post-processing injector for 64-bit"
+            VALUE "FileDescription", "ZM Shade Pro是基于ReShade的魔改版，围绕效果管理与游戏交互进行了功能增强与 UI 重构，并补齐了中文输入功能"
             VALUE "OriginalFilename", "ReShade64.dll"
     #endif
 #endif

@@ -11,6 +11,7 @@
 #include "dll_log.hpp"
 #include "dll_resources.hpp"
 #include "ini_file.hpp"
+#include "com_ptr.hpp" // com_ptr
 #include "addon_manager.hpp"
 #include "input.hpp"
 #include "imgui_widgets.hpp"
@@ -29,7 +30,10 @@
 #include <string>
 #include <mutex>
 #include <shellapi.h>
+#include <objbase.h> // CoInitializeEx, CoUninitialize, CoCreateInstance
 #include <functional>
+#include <cstdio>
+#include <vector>
 
 static int s_group_action = 0; // 0=无, 1=展开所有, 2=折叠所有, 3=展开启用
 static int s_group_mode = 0;   // 记录上次操作：0=无, 1=展开所有, 2=折叠所有, 3=展开启用
@@ -45,17 +49,91 @@ static void apply_group_mode()
 }
 
 static bool s_show_hidden = false;       // 显示隐藏的着色器
+static std::vector<std::string> s_filter_excluded_techs; // 被过滤框排除的着色器（跨帧持久，避免污染 tech.hidden）
 static bool s_show_enabled_only = false; // 仅显示启用的着色器
 static std::vector<std::string> s_user_hidden_techs;
-static std::vector<std::string> s_pending_hide_techs; // 仅显示启用模式下，取消勾选后待隐藏的着色器（重载后才隐藏）
+static std::vector<std::string> s_collapsed_groups;      // 已折叠的分组名（持久化到 ini，跨重启记忆）
+static bool s_collapsed_groups_dirty = false;            // 折叠集合变更标记，用于触发保存
+static std::vector<std::string> s_group_order;          // 用户自定义的分组顺序（持久化到 ini，支持拖动排序）
+static bool s_group_order_dirty = false;                // 分组顺序变更标记，用于触发保存
+static bool s_list_virtual_scroll = true;               // 列表虚拟化：仅绘制可见区附近的技术行，降低大数据量帧开销
+static std::filesystem::path s_bg_image_path;            // 用户自定义界面背景图路径（持久化到 ini）
+static float s_bg_image_opacity = 1.0f;                  // 背景图不透明度
+static bool s_bg_reload_needed = false;                  // 背景图需重新加载（路径/开关变更时）
+static bool s_bg_image_load_failed = false;              // 背景图加载失败标记（避免每帧重试）
+static reshade::api::resource      s_bg_tex = {};        // 背景图 GPU 纹理
+static reshade::api::resource_view s_bg_srv = {};        // 背景图 SRV
+static int s_bg_width = 0;                               // 背景图原始宽度
+static int s_bg_height = 0;                              // 背景图原始高度
+static int s_bg_image_mode = 1;                          // 背景图自适应模式：0=拉伸 1=适应 2=填充 3=平铺
+static float s_bg_tile_scale = 1.0f;                     // 平铺模式下的图块缩放（相对原始尺寸）
+	static float s_bg_offset_x = 0.0f;                       // 背景图水平偏移（像素）
+	static float s_bg_offset_y = 0.0f;                       // 背景图垂直偏移（像素）
+// 复用缓冲：构造分组树节点 ID，避免每帧多次临时字符串拼接与堆分配
+static const char *tech_group_id(const std::string &name, int uid)
+{
+	static std::string buf;
+	buf.clear();
+	buf.append(name);
+	buf.append("###techgroup");
+	buf.append(std::to_string(uid));
+	return buf.c_str();
+}
 static bool s_show_filename_in_list = false; // 着色器列表是否显示文件名，默认显示
+static bool s_show_time_stats = true;       // 是否显示每个效果的编译耗时
 
 // === 加载耗时计时（独立于 overlay 状态） ===
 static std::chrono::steady_clock::time_point s_reload_start_time;   // 最近一次重载开始时间点
 static size_t s_reload_recorded_count = 0;                          // 已记录耗时的 reload_count
 static bool s_reload_timing_active = false;                         // 是否正在计时（防止重复触发）
 static float s_last_load_duration = 0.0f;                           // 上次加载耗时（秒）
+
+// === 加载进度细分状态 ===
+static size_t      s_load_prev_completed = 0;      // 上一次已完成的着色器数量（用于推断"最近完成"文件）
+static std::string s_load_last_completed_file;     // 最近一个完成编译的着色器文件名
+
+// 将秒数格式化为可读字符串（如 "3.2s"、"1:05"）
+static std::string zm_format_duration(float seconds)
+{
+	if (seconds < 0.0f || seconds != seconds)
+		return std::string("--");
+	char buf[32];
+	const int total = static_cast<int>(seconds + 0.5f);
+	const int minutes = total / 60;
+	const int secs = total % 60;
+	if (minutes > 0)
+		ImFormatString(buf, sizeof(buf), "%d:%02d", minutes, secs);
+	else if (seconds < 10.0f)
+		ImFormatString(buf, sizeof(buf), "%.1fs", seconds);
+	else
+		ImFormatString(buf, sizeof(buf), "%ds", total);
+	return std::string(buf);
+}
+
+// 汇总当前加载进度细分信息并刷新"最近完成"文件；供多处加载界面复用。
+// total/remaining 来自 runtime，elapsed 为本次加载已用秒数。
+static std::string zm_build_load_detail(size_t total, size_t remaining, float elapsed)
+{
+	const size_t completed = total > remaining ? total - remaining : 0;
+	if (completed < s_load_prev_completed)
+	{
+		s_load_prev_completed = 0;
+		s_load_last_completed_file.clear();
+	}
+	if (completed > s_load_prev_completed && completed > 0 && completed <= total)
+		s_load_last_completed_file = std::string();
+	s_load_prev_completed = completed;
+	const float eta = (completed > 0 && total > 0)
+		? elapsed / static_cast<float>(completed) * static_cast<float>(total - completed)
+		: 0.0f;
+	char buf[256];
+	ImFormatString(buf, sizeof(buf), "已完成 %zu/%zu (%.0f%%)  已用 %s  预计剩余 %s",
+		completed, total, total > 0 ? 100.0f * static_cast<float>(completed) / static_cast<float>(total) : 0.0f,
+		zm_format_duration(elapsed).c_str(), zm_format_duration(eta).c_str());
+	return std::string(buf);
+}
 static std::unordered_map<std::string, float> s_effect_compile_times; // 效果文件路径 -> 编译耗时(秒)
+static std::vector<float> s_effect_compile_times_by_index; // 按效果索引缓存的编译耗时(秒)，避免每帧为每行构造文件名并哈希查找
 static std::vector<bool> s_prev_effect_compiled; // 上一帧各效果的编译状态快照
 
 // === 组标签编辑状态（独立 IME 通道）===
@@ -264,9 +342,218 @@ static int s_logo_height = 0;  // Logo 原始像素高度
 static reshade::api::resource      s_logo_overlay_tex = {};
 static reshade::api::resource_view s_logo_overlay_srv = {};
 
+// === Logo 内容感知进度网格（跳过中心与四角空白） ===
+// 仅记录"有内容"的格子及该格子的出现阈值；空白格阈值置 -1，永不点亮。
+static const int LOGO_REVEAL_GRID = 32;                                      // 每边网格数（越大越精细）
+static float     s_logo_cell_reveal[LOGO_REVEAL_GRID * LOGO_REVEAL_GRID];   // 每格出现阈值，<0 表示空白格
+static bool      s_logo_reveal_ready = false;                                // 网格是否已计算
+
+// 由基础 RGBA8 像素用 2x2 盒式滤波生成完整 mip 链（第 0 级为原始图像）。
+// 纹理在缩小绘制（如 314px 图显示为 48~64px）时采样低分辨率级，可显著消除锯齿。
+static std::vector<std::vector<uint8_t>> zm_build_mip_chain_rgba8(int base_w, int base_h, const unsigned char *base_pixels)
+{
+	std::vector<std::vector<uint8_t>> levels;
+	if (base_w <= 0 || base_h <= 0 || base_pixels == nullptr)
+		return levels;
+
+	levels.emplace_back(base_pixels, base_pixels + static_cast<size_t>(base_w) * static_cast<size_t>(base_h) * 4);
+
+	int cur_w = base_w;
+	int cur_h = base_h;
+	while (cur_w > 1 || cur_h > 1)
+	{
+		const int dst_w = cur_w > 1 ? cur_w / 2 : 1;
+		const int dst_h = cur_h > 1 ? cur_h / 2 : 1;
+		const std::vector<uint8_t> &src = levels.back();
+		std::vector<uint8_t> dst(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4);
+		for (int y = 0; y < dst_h; ++y)
+		{
+			for (int x = 0; x < dst_w; ++x)
+			{
+				int acc[4] = { 0, 0, 0, 0 };
+				int cnt = 0;
+				for (int dy = 0; dy < 2; ++dy)
+				{
+					const int sy = std::min(y * 2 + dy, cur_h - 1);
+					for (int dx = 0; dx < 2; ++dx)
+					{
+						const int sx = std::min(x * 2 + dx, cur_w - 1);
+						const uint8_t *p = &src[(static_cast<size_t>(sy) * cur_w + sx) * 4];
+						acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+						++cnt;
+					}
+				}
+				uint8_t *q = &dst[(static_cast<size_t>(y) * dst_w + x) * 4];
+				q[0] = static_cast<uint8_t>(acc[0] / cnt);
+				q[1] = static_cast<uint8_t>(acc[1] / cnt);
+				q[2] = static_cast<uint8_t>(acc[2] / cnt);
+				q[3] = static_cast<uint8_t>(acc[3] / cnt);
+			}
+		}
+		levels.push_back(std::move(dst));
+		cur_w = dst_w;
+		cur_h = dst_h;
+	}
+	return levels;
+}
+
 /// 从 RC 资源加载 Logo PNG 并创建 GPU 纹理与 SRV。
 /// 首次调用时执行解码与资源创建，后续调用返回缓存状态。
 /// 纹理创建失败时返回 false，调用方应回退至原始 spinner。
+/// 读取本地文件为字节缓冲，兼容非 ASCII 路径。
+static bool read_file_bytes(const std::filesystem::path &path, std::vector<uint8_t> &out)
+{
+	if (path.empty())
+		return false;
+
+	FILE *f = nullptr;
+	if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || f == nullptr)
+		return false;
+
+	fseek(f, 0, SEEK_END);
+	const long size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (size <= 0)
+	{
+		fclose(f);
+		return false;
+	}
+
+	out.resize(static_cast<size_t>(size));
+	const size_t read = fread(out.data(), 1, out.size(), f);
+	fclose(f);
+	return read == out.size();
+}
+
+/// 从用户指定文件加载界面背景图纹理。已加载或路径为空时提前返回。
+static bool load_background_texture(reshade::api::device *device, reshade::api::command_queue *queue)
+{
+	if (s_bg_srv.handle != 0)
+		return true;
+	if (s_bg_image_path.empty())
+		return false;
+
+	std::vector<uint8_t> file_data;
+	if (!read_file_bytes(s_bg_image_path, file_data))
+		return false;
+
+	int width = 0, height = 0, channels = 0;
+	unsigned char *pixels = stbi_load_from_memory(
+		reinterpret_cast<const unsigned char *>(file_data.data()),
+		static_cast<int>(file_data.size()),
+		&width, &height, &channels, 4);
+	if (pixels == nullptr)
+		return false;
+
+	s_bg_width = width;
+	s_bg_height = height;
+
+	const bool tex_created = device->create_resource(
+		reshade::api::resource_desc(
+			static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, 1,
+			reshade::api::format::r8g8b8a8_unorm, 1,
+			reshade::api::memory_heap::default_,
+			reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest),
+		nullptr,
+		reshade::api::resource_usage::shader_resource,
+		&s_bg_tex);
+
+	if (tex_created)
+	{
+		device->create_resource_view(
+			s_bg_tex,
+			reshade::api::resource_usage::shader_resource,
+			reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm),
+			&s_bg_srv);
+
+		reshade::api::command_list *cmd_list = queue->get_immediate_command_list();
+		cmd_list->barrier(s_bg_tex,
+			reshade::api::resource_usage::shader_resource,
+			reshade::api::resource_usage::copy_dest);
+
+		const reshade::api::subresource_box box = {
+			0, 0, 0,
+			static_cast<uint32_t>(width),
+			static_cast<uint32_t>(height),
+			1
+		};
+		cmd_list->update_texture_region(
+			reshade::api::subresource_data {
+				pixels,
+				static_cast<uint32_t>(width) * 4,
+				static_cast<uint32_t>(width) * static_cast<uint32_t>(height) * 4
+			},
+			s_bg_tex, 0, &box);
+
+		cmd_list->barrier(s_bg_tex,
+			reshade::api::resource_usage::copy_dest,
+			reshade::api::resource_usage::shader_resource);
+	}
+
+	stbi_image_free(pixels);
+	return s_bg_srv != 0;
+}
+
+/// 在当前窗口内绘制界面背景图：按屏幕坐标对齐，由窗口裁剪区自然裁切，使背景图仅在 ReShade 面板内可见。
+/// 支持自适应模式：0=拉伸、1=适应（完整显示）、2=填充（裁剪铺满）、3=平铺（按原始尺寸重复）。
+static void draw_background_image_in_window()
+{
+	if (s_bg_image_path.empty() || s_bg_srv.handle == 0)
+		return;
+
+	const ImGuiIO &io = ImGui::GetIO();
+	const float W = io.DisplaySize.x;
+	const float H = io.DisplaySize.y;
+	if (W <= 0.0f || H <= 0.0f)
+		return;
+
+	const float img_w = s_bg_width > 0 ? static_cast<float>(s_bg_width) : W;
+	const float img_h = s_bg_height > 0 ? static_cast<float>(s_bg_height) : H;
+	const ImU32 col = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, s_bg_image_opacity));
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+
+	if (s_bg_image_mode == 0) // 拉伸
+	{
+		dl->AddImage(s_bg_srv.handle, ImVec2(s_bg_offset_x, s_bg_offset_y), ImVec2(W + s_bg_offset_x, H + s_bg_offset_y),
+			ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), col);
+	}
+	else if (s_bg_image_mode == 1) // 适应：等比缩放完整显示，居中留边
+	{
+		const float scale = std::min(W / img_w, H / img_h);
+		const float dw = img_w * scale;
+		const float dh = img_h * scale;
+		const float x0 = (W - dw) * 0.5f + s_bg_offset_x;
+		const float y0 = (H - dh) * 0.5f + s_bg_offset_y;
+		dl->AddImage(s_bg_srv.handle, ImVec2(x0, y0), ImVec2(x0 + dw, y0 + dh),
+			ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), col);
+	}
+	else if (s_bg_image_mode == 2) // 填充：等比放大裁剪铺满，居中
+	{
+		const float scale = std::max(W / img_w, H / img_h);
+		const float dw = img_w * scale;
+		const float dh = img_h * scale;
+		const float x0 = (W - dw) * 0.5f + s_bg_offset_x;
+		const float y0 = (H - dh) * 0.5f + s_bg_offset_y;
+		dl->AddImage(s_bg_srv.handle, ImVec2(x0, y0), ImVec2(x0 + dw, y0 + dh),
+			ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), col);
+	}
+	else // 平铺
+	{
+		const float tw = img_w * s_bg_tile_scale;
+		const float th = img_h * s_bg_tile_scale;
+		if (tw > 0.0f && th > 0.0f)
+		{
+			const float sx = std::fmod(s_bg_offset_x, tw);
+			const float sy = std::fmod(s_bg_offset_y, th);
+			const float start_x = sx > 0.0f ? sx - tw : sx;
+			const float start_y = sy > 0.0f ? sy - th : sy;
+			for (float y = start_y; y < H; y += th)
+				for (float x = start_x; x < W; x += tw)
+					dl->AddImage(s_bg_srv.handle, ImVec2(x, y), ImVec2(x + tw, y + th),
+						ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), col);
+		}
+	}
+}
 static bool load_logo_texture(reshade::api::device *device, reshade::api::command_queue *queue)
 {
 	if (s_logo_srv.handle != 0)
@@ -290,10 +577,15 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 	s_logo_width = width;
 	s_logo_height = height;
 
-	// 创建 GPU 纹理并上传像素数据
+	// 创建 GPU 纹理并上传像素数据（含完整 mip 链，缩小采样消除锯齿）
+	uint16_t logo_mip_levels = 1;
+	{
+		int mip_w = width, mip_h = height;
+		while (mip_w > 1 || mip_h > 1) { mip_w = mip_w > 1 ? mip_w / 2 : 1; mip_h = mip_h > 1 ? mip_h / 2 : 1; ++logo_mip_levels; }
+	}
 	const bool tex_created = device->create_resource(
 		reshade::api::resource_desc(
-		static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, 1,
+		static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, logo_mip_levels,
 		reshade::api::format::r8g8b8a8_unorm, 1,
 		reshade::api::memory_heap::default_,
 		reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest),
@@ -306,7 +598,7 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 		device->create_resource_view(
 			s_logo_tex,
 			reshade::api::resource_usage::shader_resource,
-			reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm),
+			reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm, 0, logo_mip_levels, 0, 1),
 			&s_logo_srv);
 
 		reshade::api::command_list *cmd_list = queue->get_immediate_command_list();
@@ -314,25 +606,82 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 			reshade::api::resource_usage::shader_resource,
 			reshade::api::resource_usage::copy_dest);
 
-		const reshade::api::subresource_box box = {
-			0, 0, 0,
-			static_cast<uint32_t>(width),
-			static_cast<uint32_t>(height),
-			1
-		};
-		cmd_list->update_texture_region(
-			reshade::api::subresource_data {
-				pixels,
-				static_cast<uint32_t>(width) * 4,
-				static_cast<uint32_t>(width) * static_cast<uint32_t>(height) * 4
-			},
-			s_logo_tex, 0, &box);
+		std::vector<std::vector<uint8_t>> logo_mips = zm_build_mip_chain_rgba8(width, height, pixels);
+		int lw = width, lh = height;
+		for (int lvl = 0; lvl < static_cast<int>(logo_mips.size()); ++lvl)
+		{
+			reshade::api::subresource_box box = { 0, 0, 0, static_cast<uint32_t>(lw), static_cast<uint32_t>(lh), 1 };
+			cmd_list->update_texture_region(
+				reshade::api::subresource_data {
+					logo_mips[lvl].data(),
+					static_cast<uint32_t>(lw) * 4,
+					static_cast<uint32_t>(lw) * static_cast<uint32_t>(lh) * 4
+				},
+				s_logo_tex, static_cast<uint32_t>(lvl), &box);
+			lw = lw > 1 ? lw / 2 : 1;
+			lh = lh > 1 ? lh / 2 : 1;
+		}
 
 		cmd_list->barrier(s_logo_tex,
 			reshade::api::resource_usage::copy_dest,
 			reshade::api::resource_usage::shader_resource);
 	}
 
+	// === 预计算"内容感知"进度网格：只标记有内容的格子，并计算其出现阈值 ===
+	// 出现阈值 = 象限序号(0..3)*0.25 + 象限内"由中心向外"的归一化半径(0..1)*0.25。
+	// 空白格（中心镂空、四角镂空）阈值置 -1，永不点亮，避免出现"卡在空白"的观感。
+	{
+		const int cx = width / 2;
+		const int cy = height / 2;
+		float qmin[4] = { 1e9f, 1e9f, 1e9f, 1e9f };
+		float qmax[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				if (pixels[(static_cast<size_t>(y) * width + x) * 4 + 3] < 24)
+					continue;
+				const int qi = (x < cx ? 0 : 1) + (y < cy ? 0 : 2);
+				const float dx = static_cast<float>(x) - cx + 0.5f;
+				const float dy = static_cast<float>(y) - cy + 0.5f;
+				const float r = std::sqrt(dx * dx + dy * dy);
+				if (r < qmin[qi]) qmin[qi] = r;
+				if (r > qmax[qi]) qmax[qi] = r;
+			}
+		}
+		for (int gy = 0; gy < LOGO_REVEAL_GRID; ++gy)
+		{
+			for (int gx = 0; gx < LOGO_REVEAL_GRID; ++gx)
+			{
+				const int x0 = gx * width / LOGO_REVEAL_GRID;
+				const int x1 = (gx + 1) * width / LOGO_REVEAL_GRID;
+				const int y0 = gy * height / LOGO_REVEAL_GRID;
+				const int y1 = (gy + 1) * height / LOGO_REVEAL_GRID;
+				float earliest = 2.0f;
+				bool has = false;
+				for (int y = y0; y < y1; ++y)
+				{
+					for (int x = x0; x < x1; ++x)
+					{
+						if (pixels[(static_cast<size_t>(y) * width + x) * 4 + 3] < 24)
+							continue;
+						has = true;
+						const int qi = (x < cx ? 0 : 1) + (y < cy ? 0 : 2);
+						const float dx = static_cast<float>(x) - cx + 0.5f;
+						const float dy = static_cast<float>(y) - cy + 0.5f;
+						const float r = std::sqrt(dx * dx + dy * dy);
+						const float span = (qmax[qi] > qmin[qi]) ? (qmax[qi] - qmin[qi]) : 1.0f;
+						float local = (r - qmin[qi]) / span;
+						local = std::clamp(local, 0.0f, 1.0f);
+						const float v = qi * 0.25f + local * 0.25f;
+						if (v < earliest) earliest = v;
+					}
+				}
+				s_logo_cell_reveal[gy * LOGO_REVEAL_GRID + gx] = has ? earliest : -1.0f;
+			}
+		}
+		s_logo_reveal_ready = true;
+	}
 	stbi_image_free(pixels);
 
 	// 加载logo中心图片（IDR_LOGO_OVERLAY）
@@ -350,9 +699,14 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 		{
 			// 叠加层使用其原始尺寸创建纹理，不进行运行时缩放
 			// 注意：叠加层图片应在 RC 资源中预缩放到与 Logo 主图一致的尺寸
+			uint16_t ov_mip_levels = 1;
+			{
+				int mip_w = overlay_w, mip_h = overlay_h;
+				while (mip_w > 1 || mip_h > 1) { mip_w = mip_w > 1 ? mip_w / 2 : 1; mip_h = mip_h > 1 ? mip_h / 2 : 1; ++ov_mip_levels; }
+			}
 			const bool ov_tex_created = device->create_resource(
 				reshade::api::resource_desc(
-				static_cast<uint32_t>(overlay_w), static_cast<uint32_t>(overlay_h), 1, 1,
+				static_cast<uint32_t>(overlay_w), static_cast<uint32_t>(overlay_h), 1, ov_mip_levels,
 				reshade::api::format::r8g8b8a8_unorm, 1,
 				reshade::api::memory_heap::default_,
 				reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest),
@@ -365,7 +719,7 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 				device->create_resource_view(
 					s_logo_overlay_tex,
 					reshade::api::resource_usage::shader_resource,
-					reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm),
+					reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm, 0, ov_mip_levels, 0, 1),
 					&s_logo_overlay_srv);
 
 				reshade::api::command_list *cmd_list = queue->get_immediate_command_list();
@@ -373,19 +727,21 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 					reshade::api::resource_usage::shader_resource,
 					reshade::api::resource_usage::copy_dest);
 
-				const reshade::api::subresource_box ov_box = {
-					0, 0, 0,
-					static_cast<uint32_t>(overlay_w),
-					static_cast<uint32_t>(overlay_h),
-					1
-				};
-				cmd_list->update_texture_region(
-					reshade::api::subresource_data {
-						overlay_pixels,
-						static_cast<uint32_t>(overlay_w) * 4,
-						static_cast<uint32_t>(overlay_w) * static_cast<uint32_t>(overlay_h) * 4
-					},
-					s_logo_overlay_tex, 0, &ov_box);
+				std::vector<std::vector<uint8_t>> ov_mips = zm_build_mip_chain_rgba8(overlay_w, overlay_h, overlay_pixels);
+				int olw = overlay_w, olh = overlay_h;
+				for (int lvl = 0; lvl < static_cast<int>(ov_mips.size()); ++lvl)
+				{
+					reshade::api::subresource_box ov_box = { 0, 0, 0, static_cast<uint32_t>(olw), static_cast<uint32_t>(olh), 1 };
+					cmd_list->update_texture_region(
+						reshade::api::subresource_data {
+							ov_mips[lvl].data(),
+							static_cast<uint32_t>(olw) * 4,
+							static_cast<uint32_t>(olw) * static_cast<uint32_t>(olh) * 4
+						},
+						s_logo_overlay_tex, static_cast<uint32_t>(lvl), &ov_box);
+					olw = olw > 1 ? olw / 2 : 1;
+					olh = olh > 1 ? olh / 2 : 1;
+				}
 
 				cmd_list->barrier(s_logo_overlay_tex,
 					reshade::api::resource_usage::copy_dest,
@@ -405,7 +761,8 @@ static bool load_logo_texture(reshade::api::device *device, reshade::api::comman
 /// <param name="progress">加载进度，取值范围 [0.0, 1.0]</param>
 /// <param name="centered">true 时在窗口中央绘制（主界面）；false 时在光标位置绘制（顶栏）</param>
 
-static void draw_loading_logo(float progress, bool centered = false)
+
+static void draw_loading_logo(float progress, bool centered = false, const char *detail = nullptr)
 {
 	if (s_logo_srv == 0)
 		return;
@@ -444,44 +801,74 @@ static void draw_loading_logo(float progress, bool centered = false)
 
 	ImDrawList *draw_list = ImGui::GetWindowDrawList();
 
-	// 左上象限：裁剪区域从中心点向左上角扩展
-	if (t[0] > 0.0f)
+	if (s_logo_reveal_ready)
 	{
-		draw_list->PushClipRect(
-			ImVec2(mid.x - half * t[0], mid.y - half * t[0]),
-			mid);
-		draw_list->AddImage(s_logo_srv.handle, min, max);
-		draw_list->PopClipRect();
+		// 内容感知绘制：仅点亮"有内容且已达到出现阈值"的格子（跳过中心与四角空白）。
+		// 按行把连续点亮的格子合并为一个裁剪矩形，减少绘制批次。
+		const float cell_w = logo_size / LOGO_REVEAL_GRID;
+		const float cell_h = logo_size / LOGO_REVEAL_GRID;
+		for (int gy = 0; gy < LOGO_REVEAL_GRID; ++gy)
+		{
+			int run_start = -1;
+			for (int gx = 0; gx <= LOGO_REVEAL_GRID; ++gx)
+			{
+				bool on = false;
+				if (gx < LOGO_REVEAL_GRID)
+				{
+					const float rv = s_logo_cell_reveal[gy * LOGO_REVEAL_GRID + gx];
+					on = (rv >= 0.0f && rv <= progress);
+				}
+				if (on && run_start < 0)
+				{
+					run_start = gx;
+				}
+				else if (!on && run_start >= 0)
+				{
+					draw_list->PushClipRect(
+						ImVec2(min.x + run_start * cell_w, min.y + gy * cell_h),
+						ImVec2(min.x + gx * cell_w, min.y + (gy + 1) * cell_h));
+					draw_list->AddImage(s_logo_srv.handle, min, max);
+					draw_list->PopClipRect();
+					run_start = -1;
+				}
+			}
+		}
 	}
-
-	// 右上象限：裁剪区域从中心点向右上角扩展
-	if (t[1] > 0.0f)
+	else
 	{
-		draw_list->PushClipRect(
-			ImVec2(mid.x, mid.y - half * t[1]),
-			ImVec2(mid.x + half * t[1], mid.y));
-		draw_list->AddImage(s_logo_srv.handle, min, max);
-		draw_list->PopClipRect();
-	}
-
-	// 左下象限：裁剪区域从中心点向左下角扩展
-	if (t[2] > 0.0f)
-	{
-		draw_list->PushClipRect(
-			ImVec2(mid.x - half * t[2], mid.y),
-			ImVec2(mid.x, mid.y + half * t[2]));
-		draw_list->AddImage(s_logo_srv.handle, min, max);
-		draw_list->PopClipRect();
-	}
-
-	// 右下象限：裁剪区域从中心点向右下角扩展
-	if (t[3] > 0.0f)
-	{
-		draw_list->PushClipRect(
-			mid,
-			ImVec2(mid.x + half * t[3], mid.y + half * t[3]));
-		draw_list->AddImage(s_logo_srv.handle, min, max);
-		draw_list->PopClipRect();
+		// 回退：原始四象限裁剪（网格未就绪时）
+		if (t[0] > 0.0f)
+		{
+			draw_list->PushClipRect(
+				ImVec2(mid.x - half * t[0], mid.y - half * t[0]),
+				mid);
+			draw_list->AddImage(s_logo_srv.handle, min, max);
+			draw_list->PopClipRect();
+		}
+		if (t[1] > 0.0f)
+		{
+			draw_list->PushClipRect(
+				ImVec2(mid.x, mid.y - half * t[1]),
+				ImVec2(mid.x + half * t[1], mid.y));
+			draw_list->AddImage(s_logo_srv.handle, min, max);
+			draw_list->PopClipRect();
+		}
+		if (t[2] > 0.0f)
+		{
+			draw_list->PushClipRect(
+				ImVec2(mid.x - half * t[2], mid.y),
+				ImVec2(mid.x, mid.y + half * t[2]));
+			draw_list->AddImage(s_logo_srv.handle, min, max);
+			draw_list->PopClipRect();
+		}
+		if (t[3] > 0.0f)
+		{
+			draw_list->PushClipRect(
+				mid,
+				ImVec2(mid.x + half * t[3], mid.y + half * t[3]));
+			draw_list->AddImage(s_logo_srv.handle, min, max);
+			draw_list->PopClipRect();
+		}
 	}
 
 	// 百分比文字：Logo 正下方水平居中
@@ -492,6 +879,16 @@ static void draw_loading_logo(float progress, bool centered = false)
 		ImVec2(mid.x - text_size.x * 0.5f, max.y + 4.0f),
 		ImGui::GetColorU32(ImGuiCol_Text),
 		buffer);
+	float detail_h = 0.0f;
+	if (detail != nullptr && detail[0] != '\0')
+	{
+		const ImVec2 detail_size = ImGui::CalcTextSize(detail);
+		draw_list->AddText(
+			ImVec2(mid.x - detail_size.x * 0.5f, max.y + 4.0f + text_size.y + 2.0f),
+			ImGui::GetColorU32(ImGuiCol_Text),
+			detail);
+		detail_h = detail_size.y + 4.0f;
+	}
 
 	// 叠加层：始终完全显示在 Logo 之上
     // 叠加层图片应与 Logo 主图尺寸一致，否则需确保两者在 RC 资源中预缩放到相同尺寸
@@ -500,7 +897,7 @@ static void draw_loading_logo(float progress, bool centered = false)
 		draw_list->AddImage(s_logo_overlay_srv.handle, min, max, ImVec2(0, 0), ImVec2(1, 1));
 	}
 	// 添加占位控件，使 auto-resize 窗口正确计算高度
-	ImGui::Dummy(ImVec2(logo_size, logo_size + text_size.y + 4.0f));
+	ImGui::Dummy(ImVec2(logo_size, logo_size + 4.0f + text_size.y + detail_h));
 }
 
 // ===  IME 输入窗口 ===
@@ -510,6 +907,10 @@ static std::atomic<bool>  s_ime_is_group_edit { false };  // 新增：标记当�
 static std::atomic<bool>  s_ime_active { false };
 static std::atomic<bool>  s_ime_filter_pending { false };
 static std::atomic<bool>  s_ime_closing { false };
+static std::atomic<bool>  s_ime_path_edit { false };   // 配置文件路径输入模式
+static std::mutex         s_ime_path_mutex;
+static std::string        s_ime_path_result;
+static std::atomic<bool>  s_ime_path_done { false };
 static WNDPROC            s_orig_edit_proc = nullptr;
 static int                s_ime_edit_width = 300;
 static int                s_ime_edit_height = 25;
@@ -519,6 +920,31 @@ static std::atomic<bool>  s_ime_pos_update { false };
 static std::atomic<bool>  s_ime_clear_pending { false };
 static std::wstring          s_ime_font_path;
 static int                   s_ime_font_size = 13;
+static COLORREF              s_ime_bg_color = RGB(0, 0, 0);
+static COLORREF              s_ime_text_color = RGB(255, 255, 255);
+static HBRUSH                s_ime_bg_brush = nullptr;
+
+// 将 ImGui 颜色（可能带 alpha）合成到窗口背景后，转为不透明 COLORREF（用于原生 IME 输入框背景）
+static COLORREF ime_opaque_bg_from_u32(ImU32 col)
+{
+	const ImVec4 c = ImGui::ColorConvertU32ToFloat4(col);
+	const ImVec4 wb = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+	const float a = c.w;
+	return RGB(
+		(int)((wb.x * (1.0f - a) + c.x * a) * 255.0f + 0.5f),
+		(int)((wb.y * (1.0f - a) + c.y * a) * 255.0f + 0.5f),
+		(int)((wb.z * (1.0f - a) + c.z * a) * 255.0f + 0.5f));
+}
+
+// 当前主题文本颜色 -> COLORREF（用于原生 IME 输入框文字）
+static COLORREF ime_text_color_from_style()
+{
+	const ImVec4 t = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+	return RGB(
+		(int)(t.x * 255.0f + 0.5f),
+		(int)(t.y * 255.0f + 0.5f),
+		(int)(t.z * 255.0f + 0.5f));
+}
 
 static bool get_font_family_name(const wchar_t *path, wchar_t *out, int out_len)
 {
@@ -676,6 +1102,9 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			}
 		}
 
+		if (s_ime_bg_brush == nullptr)
+			s_ime_bg_brush = CreateSolidBrush(s_ime_bg_color);
+
 		SetFocus(edit);
 		return 0;
 	}
@@ -697,12 +1126,22 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			{
 				if (s_ime_is_group_edit.load())
 					s_group_ime_done = true; // 组标签模式：仅标记完成，不触发搜索过滤
+				else if (s_ime_path_edit.load())
+					s_ime_path_done = true; // 配置文件路径模式：同样不触发搜索过滤
 				else
 					s_ime_filter_pending = true;
 				close_ime_dialog(hwnd, false);
 			}
 		}
 		return 0;
+	case WM_CTLCOLOREDIT:
+	case WM_CTLCOLORSTATIC:
+	{
+		HDC hdc = reinterpret_cast<HDC>(wp);
+		SetTextColor(hdc, s_ime_text_color);
+		SetBkColor(hdc, s_ime_bg_color);
+		return reinterpret_cast<LRESULT>(s_ime_bg_brush);
+	}
 	case WM_COMMAND:
 		if (HIWORD(wp) == EN_CHANGE && LOWORD(wp) == 1001)
 		{
@@ -717,6 +1156,12 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				std::lock_guard<std::mutex> lock(s_group_ime_mutex);
 				s_group_ime_result = buf;
 			}
+			else if (s_ime_path_edit.load())
+			{
+				// 配置文件路径模式：结果写入独立通道，不触发效果搜索过滤
+				std::lock_guard<std::mutex> lock(s_ime_path_mutex);
+				s_ime_path_result = buf;
+			}
 			else
 			{
 				// 搜索框模式：正常写入并标记过滤待处理
@@ -730,6 +1175,8 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		{
 			if (s_ime_is_group_edit.load())
 				s_group_ime_done = true;
+			else if (s_ime_path_edit.load())
+				s_ime_path_done = true;
 			close_ime_dialog(hwnd);
 			return 0;
 		}
@@ -737,6 +1184,8 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		{
 			if (s_ime_is_group_edit.load())
 				s_group_ime_done = true;
+			else if (s_ime_path_edit.load())
+				s_ime_path_done = true;
 			close_ime_dialog(hwnd);
 			return 0;
 		}
@@ -744,24 +1193,34 @@ static LRESULT CALLBACK ime_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_CLOSE:
 		if (s_ime_is_group_edit.load())
 			s_group_ime_done = true;
+		else if (s_ime_path_edit.load())
+			s_ime_path_done = true;
 		close_ime_dialog(hwnd);
 		return 0;
 	case WM_DESTROY:
+		if (s_ime_bg_brush != nullptr)
+		{
+			DeleteObject(s_ime_bg_brush);
+			s_ime_bg_brush = nullptr;
+		}
 		PostQuitMessage(0);
 		return 0;
 	}
 	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y, int edit_width, int edit_height, const wchar_t *font_path, int font_size)
+static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y, int edit_width, int edit_height, const wchar_t *font_path, int font_size, COLORREF bg_color, COLORREF text_color, bool for_config_path = false)
 {
 	s_ime_active = true;
 	s_ime_closing = false;
 	s_ime_filter_pending = false;
 	s_ime_is_group_edit = s_group_ime_edit_active;
+	s_ime_path_edit = for_config_path;
 	s_ime_edit_width = edit_width > 0 ? edit_width : 300;
 	s_ime_edit_height = edit_height > 0 ? edit_height : 25;
 	s_ime_font_size = font_size > 0 ? font_size : 13;
+	s_ime_bg_color = bg_color;
+	s_ime_text_color = text_color;
 	s_ime_font_path = font_path ? font_path : L"";
 	s_ime_target_x.store(pos_x);
 	s_ime_target_y.store(pos_y);
@@ -779,6 +1238,11 @@ static void open_ime_input_dialog(const char *initial_text, int pos_x, int pos_y
 	{
 		std::lock_guard<std::mutex> lock(s_group_ime_mutex);
 		s_group_ime_result = initial_text ? initial_text : "";
+	}
+	else if (for_config_path)
+	{
+		std::lock_guard<std::mutex> lock(s_ime_path_mutex);
+		s_ime_path_result = initial_text ? initial_text : "";
 	}
 	else
 	{
@@ -965,8 +1429,18 @@ static bool find_technique_annotation_region(
 	fseek(file, 0, SEEK_END);
 	const long fsize = ftell(file);
 	fseek(file, 0, SEEK_SET);
-	out_info.content.resize(fsize);
-	fread(out_info.content.data(), 1, fsize, file);
+	// ftell 失败或空文件时直接返回，避免 resize(负值) 造成未定义行为
+	if (fsize <= 0)
+	{
+		fclose(file);
+		return false;
+	}
+	out_info.content.resize(static_cast<size_t>(fsize));
+	if (fread(out_info.content.data(), 1, static_cast<size_t>(fsize), file) != static_cast<size_t>(fsize))
+	{
+		fclose(file);
+		return false;
+	}
 	fclose(file);
 
 	// 定位 technique 名称
@@ -1086,11 +1560,20 @@ static bool find_technique_annotation_region(
 /// </summary>
 static bool write_technique_file(const std::filesystem::path &source_file, const std::string &content)
 {
-	if (FILE *wfile = _wfsopen(source_file.c_str(), L"wb", SH_DENYWR))
+	// 写入前备份原文件，避免注释区编辑出错后无法恢复
+{
+	std::error_code backup_ec;
+	std::filesystem::path backup_path = source_file;
+	backup_path += L".bak";
+	std::filesystem::copy_file(source_file, backup_path, std::filesystem::copy_options::overwrite_existing, backup_ec);
+}
+
+if (FILE *wfile = _wfsopen(source_file.c_str(), L"wb", SH_DENYWR))
 	{
-		fwrite(content.data(), 1, content.size(), wfile);
+		const size_t written = fwrite(content.data(), 1, content.size(), wfile);
 		fclose(wfile);
-		return true;
+		// 仅当完整写入时才返回成功，防止半截文件覆盖源文件
+		return written == content.size();
 	}
 	return false;
 }
@@ -1535,6 +2018,14 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	config.get("OVERLAY", "EffectGroupExpandMode", reinterpret_cast<int &>(_effects_group_expand_mode));
 	config.get("OVERLAY", "EffectGroupingEnabled", _effects_grouping_enabled);
 	config.get("OVERLAY", "GroupMode", _effects_group_expand_mode_cache);
+	config.get("OVERLAY", "CollapsedGroups", s_collapsed_groups);
+	config.get("OVERLAY", "GroupOrder", s_group_order);
+	config.get("OVERLAY", "BackgroundImage", s_bg_image_path);
+	config.get("OVERLAY", "BackgroundImageOpacity", s_bg_image_opacity);
+	config.get("OVERLAY", "BackgroundImageMode", s_bg_image_mode);
+	config.get("OVERLAY", "BackgroundOffsetX", s_bg_offset_x);
+	config.get("OVERLAY", "BackgroundOffsetY", s_bg_offset_y);
+	config.get("OVERLAY", "BackgroundTileScale", s_bg_tile_scale);
 	{
 		int show_hidden = s_show_hidden ? 1 : 0;
 		config.get("OVERLAY", "ShowHidden", show_hidden);
@@ -1549,6 +2040,11 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 		int show_filename = s_show_filename_in_list ? 1 : 0;
 		config.get("OVERLAY", "ShowFilenameInList", show_filename);
 		s_show_filename_in_list = show_filename != 0;
+	}
+	{
+		int show_time_stats = s_show_time_stats ? 1 : 0;
+		config.get("OVERLAY", "ShowTimeStats", show_time_stats);
+		s_show_time_stats = show_time_stats != 0;
 	}
 	{
 		int effects_grouping_enabled = _effects_grouping_enabled ? 1 : 0;
@@ -1567,7 +2063,8 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	config.get("STYLE", "EditorStyleIndex", _editor_style_index);
 	config.get("STYLE", "Font", _font_path);
 	config.get("STYLE", "FontSize", _font_size);
-	config.get("STYLE", "FontScale", _imgui_context->Style.FontScaleMain);
+	if (!config.get("STYLE", "FontScale", _imgui_context->Style.FontScaleMain) && _font_size == 13.0f)
+		_imgui_context->Style.FontScaleMain = 0.0f;
 	config.get("STYLE", "FPSScale", _fps_scale);
 	config.get("STYLE", "FrameRounding", imgui_style.FrameRounding);
 	config.get("STYLE", "GrabRounding", imgui_style.GrabRounding);
@@ -1659,9 +2156,18 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("OVERLAY", "EffectGroupExpandMode", static_cast<int>(_effects_group_expand_mode));
 	config.set("OVERLAY", "EffectGroupingEnabled", _effects_grouping_enabled);
 	config.set("OVERLAY", "GroupMode", _effects_group_expand_mode_cache);
+	config.set("OVERLAY", "CollapsedGroups", s_collapsed_groups);
+	config.set("OVERLAY", "GroupOrder", s_group_order);
+	config.set("OVERLAY", "BackgroundImage", s_bg_image_path);
+	config.set("OVERLAY", "BackgroundImageOpacity", s_bg_image_opacity);
+	config.set("OVERLAY", "BackgroundImageMode", s_bg_image_mode);
+	config.set("OVERLAY", "BackgroundOffsetX", s_bg_offset_x);
+	config.set("OVERLAY", "BackgroundOffsetY", s_bg_offset_y);
+	config.set("OVERLAY", "BackgroundTileScale", s_bg_tile_scale);
 	config.set("OVERLAY", "ShowHidden", s_show_hidden ? 1 : 0);
 	config.set("OVERLAY", "ShowEnabledOnly", s_show_enabled_only ? 1 : 0);
 	config.set("OVERLAY", "ShowFilenameInList", s_show_filename_in_list ? 1 : 0);
+	config.set("OVERLAY", "ShowTimeStats", s_show_time_stats ? 1 : 0);
 	config.set("OVERLAY", "AutoSavePreset", _auto_save_preset);
 	config.set("OVERLAY", "ShowPresetTransitionMessage", _show_preset_transition_message);
 
@@ -1883,6 +2389,384 @@ void reshade::runtime::load_custom_style()
 		colors[ImGuiCol_NavWindowingDimBg] = ImColor(0x20362b00); // Customized
 		colors[ImGuiCol_ModalWindowDimBg] = ImColor(0x20362b00); // Customized
 		break;
+	case 7:
+		colors[ImGuiCol_Text] = ImColor(0xff6b4a57);
+		colors[ImGuiCol_TextDisabled] = ImColor(0xffb79ba6);
+		colors[ImGuiCol_WindowBg] = ImColor(0xfffff0f5);
+		colors[ImGuiCol_ChildBg] = ImColor(0x00fff0f5);
+		colors[ImGuiCol_PopupBg] = ImColor(0xfdfaf0f5);
+		colors[ImGuiCol_Border] = ImColor(0xfff3d9e2);
+		colors[ImGuiCol_BorderShadow] = ImColor();
+		colors[ImGuiCol_FrameBg] = ImColor(0xfdfbe4ec);
+		colors[ImGuiCol_FrameBgHovered] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_FrameBgActive] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_TitleBg] = ImColor(0xfffff0f5);
+		colors[ImGuiCol_TitleBgActive] = ImColor(0xfffbe4ec);
+		colors[ImGuiCol_TitleBgCollapsed] = ImColor(0xfffff0f5);
+		colors[ImGuiCol_MenuBarBg] = ImColor(0xfffbe4ec);
+		colors[ImGuiCol_ScrollbarBg] = ImColor(0xfffff0f5);
+		colors[ImGuiCol_ScrollbarGrab] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImColor(0xffecc0d0);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImColor(0xffe0a9bd);
+		colors[ImGuiCol_CheckMark] = ImColor(0xffd1698c);
+		colors[ImGuiCol_SliderGrab] = ImColor(0xffe8a7bd);
+		colors[ImGuiCol_SliderGrabActive] = ImColor(0xffd1698c);
+		colors[ImGuiCol_Button] = ImColor(0xfffbe4ec);
+		colors[ImGuiCol_ButtonHovered] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_ButtonActive] = ImColor(0xffecc0d0);
+		colors[ImGuiCol_Header] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_HeaderHovered] = ImColor(0xffecc0d0);
+		colors[ImGuiCol_HeaderActive] = ImColor(0xffe0a9bd);
+		colors[ImGuiCol_Separator] = ImColor(0xfff3d9e2);
+		colors[ImGuiCol_SeparatorHovered] = ImColor(0xffe0a9bd);
+		colors[ImGuiCol_SeparatorActive] = ImColor(0xffd1698c);
+		colors[ImGuiCol_ResizeGrip] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_ResizeGripHovered] = ImColor(0xffe0a9bd);
+		colors[ImGuiCol_ResizeGripActive] = ImColor(0xffd1698c);
+		colors[ImGuiCol_Tab] = ImColor(0xfffff0f5);
+		colors[ImGuiCol_TabHovered] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_TabSelected] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_TabSelectedOverline] = ImColor(0xffe0a9bd);
+		colors[ImGuiCol_TabDimmed] = ImColor(0xfffff0f5);
+		colors[ImGuiCol_TabDimmedSelected] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImColor(0xfff6d3df);
+		colors[ImGuiCol_DockingPreview] = ImColor(0xeee0a9bd);
+		colors[ImGuiCol_DockingEmptyBg] = ImColor();
+		colors[ImGuiCol_PlotLines] = ImColor(0xffd1698c);
+		colors[ImGuiCol_PlotLinesHovered] = ImColor(0xffb0506e);
+		colors[ImGuiCol_PlotHistogram] = ImColor(0xffd1698c);
+		colors[ImGuiCol_PlotHistogramHovered] = ImColor(0xffb0506e);
+		colors[ImGuiCol_TextSelectedBg] = ImColor(0xfff19cb8);
+		colors[ImGuiCol_DragDropTarget] = ImColor(0xffd1698c);
+		colors[ImGuiCol_NavCursor] = ImColor();
+		colors[ImGuiCol_NavWindowingHighlight] = ImColor(0xeee8a7bd);
+		colors[ImGuiCol_NavWindowingDimBg] = ImColor(0x40bf7a94);
+		colors[ImGuiCol_ModalWindowDimBg] = ImColor(0x40bf7a94);
+		break;
+	case 8: // Nord
+		colors[ImGuiCol_Text] = ImVec4(0.847059f, 0.870588f, 0.913725f, 1.000000f);
+		colors[ImGuiCol_TextDisabled] = ImVec4(0.847059f, 0.870588f, 0.913725f, 0.500000f);
+		colors[ImGuiCol_WindowBg] = ImVec4(0.180392f, 0.203922f, 0.250980f, 1.000000f);
+		colors[ImGuiCol_ChildBg] = ImVec4(0.180392f, 0.203922f, 0.250980f, 0.000000f);
+		colors[ImGuiCol_PopupBg] = ImVec4(0.180392f, 0.203922f, 0.250980f, 0.950000f);
+		colors[ImGuiCol_Border] = ImVec4(0.298039f, 0.337255f, 0.415686f, 0.600000f);
+		colors[ImGuiCol_BorderShadow] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_FrameBg] = ImVec4(0.231373f, 0.258824f, 0.321569f, 0.900000f);
+		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.262745f, 0.298039f, 0.368627f, 1.000000f);
+		colors[ImGuiCol_FrameBgActive] = ImVec4(0.298039f, 0.337255f, 0.415686f, 1.000000f);
+		colors[ImGuiCol_TitleBg] = ImVec4(0.180392f, 0.203922f, 0.250980f, 1.000000f);
+		colors[ImGuiCol_TitleBgActive] = ImVec4(0.231373f, 0.258824f, 0.321569f, 1.000000f);
+		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.180392f, 0.203922f, 0.250980f, 1.000000f);
+		colors[ImGuiCol_MenuBarBg] = ImVec4(0.231373f, 0.258824f, 0.321569f, 1.000000f);
+		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.180392f, 0.203922f, 0.250980f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.231373f, 0.258824f, 0.321569f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.262745f, 0.298039f, 0.368627f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.298039f, 0.337255f, 0.415686f, 1.000000f);
+		colors[ImGuiCol_CheckMark] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_SliderGrab] = ImVec4(0.505882f, 0.631373f, 0.756863f, 1.000000f);
+		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.560784f, 0.737255f, 0.733333f, 1.000000f);
+		colors[ImGuiCol_Button] = ImVec4(0.231373f, 0.258824f, 0.321569f, 0.700000f);
+		colors[ImGuiCol_ButtonHovered] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_ButtonActive] = ImVec4(0.560784f, 0.737255f, 0.733333f, 1.000000f);
+		colors[ImGuiCol_Header] = ImVec4(0.231373f, 0.258824f, 0.321569f, 0.800000f);
+		colors[ImGuiCol_HeaderHovered] = ImVec4(0.533333f, 0.752941f, 0.815686f, 0.800000f);
+		colors[ImGuiCol_HeaderActive] = ImVec4(0.560784f, 0.737255f, 0.733333f, 1.000000f);
+		colors[ImGuiCol_Separator] = ImVec4(0.298039f, 0.337255f, 0.415686f, 0.600000f);
+		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_SeparatorActive] = ImVec4(0.560784f, 0.737255f, 0.733333f, 1.000000f);
+		colors[ImGuiCol_ResizeGrip] = ImVec4(0.505882f, 0.631373f, 0.756863f, 0.200000f);
+		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.560784f, 0.737255f, 0.733333f, 1.000000f);
+		colors[ImGuiCol_Tab] = ImVec4(0.231373f, 0.258824f, 0.321569f, 0.600000f);
+		colors[ImGuiCol_TabHovered] = ImVec4(0.262745f, 0.298039f, 0.368627f, 1.000000f);
+		colors[ImGuiCol_TabSelected] = ImVec4(0.298039f, 0.337255f, 0.415686f, 1.000000f);
+		colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_TabDimmed] = ImVec4(0.231373f, 0.258824f, 0.321569f, 0.300000f);
+		colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.231373f, 0.258824f, 0.321569f, 1.000000f);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.231373f, 0.258824f, 0.321569f, 1.000000f);
+		colors[ImGuiCol_DockingPreview] = ImVec4(0.505882f, 0.631373f, 0.756863f, 0.700000f);
+		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.180392f, 0.203922f, 0.250980f, 1.000000f);
+		colors[ImGuiCol_PlotLines] = ImVec4(0.505882f, 0.631373f, 0.756863f, 1.000000f);
+		colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_PlotHistogram] = ImVec4(0.505882f, 0.631373f, 0.756863f, 1.000000f);
+		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.505882f, 0.631373f, 0.756863f, 0.400000f);
+		colors[ImGuiCol_DragDropTarget] = ImVec4(0.533333f, 0.752941f, 0.815686f, 1.000000f);
+		colors[ImGuiCol_NavCursor] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.533333f, 0.752941f, 0.815686f, 0.900000f);
+		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.200000f);
+		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.350000f);
+		break;
+	case 9: // Dracula
+		colors[ImGuiCol_Text] = ImVec4(0.972549f, 0.972549f, 0.949020f, 1.000000f);
+		colors[ImGuiCol_TextDisabled] = ImVec4(0.972549f, 0.972549f, 0.949020f, 0.500000f);
+		colors[ImGuiCol_WindowBg] = ImVec4(0.156863f, 0.164706f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_ChildBg] = ImVec4(0.156863f, 0.164706f, 0.211765f, 0.000000f);
+		colors[ImGuiCol_PopupBg] = ImVec4(0.156863f, 0.164706f, 0.211765f, 0.950000f);
+		colors[ImGuiCol_Border] = ImVec4(0.384314f, 0.447059f, 0.643137f, 0.600000f);
+		colors[ImGuiCol_BorderShadow] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_FrameBg] = ImVec4(0.266667f, 0.278431f, 0.352941f, 0.900000f);
+		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.305882f, 0.321569f, 0.439216f, 1.000000f);
+		colors[ImGuiCol_FrameBgActive] = ImVec4(0.384314f, 0.447059f, 0.643137f, 1.000000f);
+		colors[ImGuiCol_TitleBg] = ImVec4(0.156863f, 0.164706f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_TitleBgActive] = ImVec4(0.129412f, 0.133333f, 0.172549f, 1.000000f);
+		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.156863f, 0.164706f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_MenuBarBg] = ImVec4(0.129412f, 0.133333f, 0.172549f, 1.000000f);
+		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.156863f, 0.164706f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.266667f, 0.278431f, 0.352941f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.305882f, 0.321569f, 0.439216f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.384314f, 0.447059f, 0.643137f, 1.000000f);
+		colors[ImGuiCol_CheckMark] = ImVec4(0.313725f, 0.980392f, 0.482353f, 1.000000f);
+		colors[ImGuiCol_SliderGrab] = ImVec4(0.741176f, 0.576471f, 0.976471f, 1.000000f);
+		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.545098f, 0.913725f, 0.992157f, 1.000000f);
+		colors[ImGuiCol_Button] = ImVec4(0.266667f, 0.278431f, 0.352941f, 0.700000f);
+		colors[ImGuiCol_ButtonHovered] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_ButtonActive] = ImVec4(0.545098f, 0.913725f, 0.992157f, 1.000000f);
+		colors[ImGuiCol_Header] = ImVec4(0.266667f, 0.278431f, 0.352941f, 0.800000f);
+		colors[ImGuiCol_HeaderHovered] = ImVec4(1.000000f, 0.474510f, 0.776471f, 0.800000f);
+		colors[ImGuiCol_HeaderActive] = ImVec4(0.545098f, 0.913725f, 0.992157f, 1.000000f);
+		colors[ImGuiCol_Separator] = ImVec4(0.384314f, 0.447059f, 0.643137f, 0.600000f);
+		colors[ImGuiCol_SeparatorHovered] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_SeparatorActive] = ImVec4(0.545098f, 0.913725f, 0.992157f, 1.000000f);
+		colors[ImGuiCol_ResizeGrip] = ImVec4(0.741176f, 0.576471f, 0.976471f, 0.200000f);
+		colors[ImGuiCol_ResizeGripHovered] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.545098f, 0.913725f, 0.992157f, 1.000000f);
+		colors[ImGuiCol_Tab] = ImVec4(0.266667f, 0.278431f, 0.352941f, 0.600000f);
+		colors[ImGuiCol_TabHovered] = ImVec4(0.305882f, 0.321569f, 0.439216f, 1.000000f);
+		colors[ImGuiCol_TabSelected] = ImVec4(0.384314f, 0.447059f, 0.643137f, 1.000000f);
+		colors[ImGuiCol_TabSelectedOverline] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_TabDimmed] = ImVec4(0.266667f, 0.278431f, 0.352941f, 0.300000f);
+		colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.266667f, 0.278431f, 0.352941f, 1.000000f);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.266667f, 0.278431f, 0.352941f, 1.000000f);
+		colors[ImGuiCol_DockingPreview] = ImVec4(0.741176f, 0.576471f, 0.976471f, 0.700000f);
+		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.156863f, 0.164706f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_PlotLines] = ImVec4(0.741176f, 0.576471f, 0.976471f, 1.000000f);
+		colors[ImGuiCol_PlotLinesHovered] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_PlotHistogram] = ImVec4(0.741176f, 0.576471f, 0.976471f, 1.000000f);
+		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.741176f, 0.576471f, 0.976471f, 0.400000f);
+		colors[ImGuiCol_DragDropTarget] = ImVec4(1.000000f, 0.474510f, 0.776471f, 1.000000f);
+		colors[ImGuiCol_NavCursor] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(1.000000f, 0.474510f, 0.776471f, 0.900000f);
+		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.200000f);
+		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.350000f);
+		break;
+	case 10: // Monokai
+		colors[ImGuiCol_Text] = ImVec4(0.972549f, 0.972549f, 0.949020f, 1.000000f);
+		colors[ImGuiCol_TextDisabled] = ImVec4(0.972549f, 0.972549f, 0.949020f, 0.500000f);
+		colors[ImGuiCol_WindowBg] = ImVec4(0.152941f, 0.156863f, 0.133333f, 1.000000f);
+		colors[ImGuiCol_ChildBg] = ImVec4(0.152941f, 0.156863f, 0.133333f, 0.000000f);
+		colors[ImGuiCol_PopupBg] = ImVec4(0.152941f, 0.156863f, 0.133333f, 0.950000f);
+		colors[ImGuiCol_Border] = ImVec4(0.458824f, 0.443137f, 0.368627f, 0.600000f);
+		colors[ImGuiCol_BorderShadow] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_FrameBg] = ImVec4(0.243137f, 0.239216f, 0.196078f, 0.900000f);
+		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.290196f, 0.278431f, 0.235294f, 1.000000f);
+		colors[ImGuiCol_FrameBgActive] = ImVec4(0.286275f, 0.282353f, 0.243137f, 1.000000f);
+		colors[ImGuiCol_TitleBg] = ImVec4(0.152941f, 0.156863f, 0.133333f, 1.000000f);
+		colors[ImGuiCol_TitleBgActive] = ImVec4(0.117647f, 0.121569f, 0.109804f, 1.000000f);
+		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.152941f, 0.156863f, 0.133333f, 1.000000f);
+		colors[ImGuiCol_MenuBarBg] = ImVec4(0.117647f, 0.121569f, 0.109804f, 1.000000f);
+		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.152941f, 0.156863f, 0.133333f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.243137f, 0.239216f, 0.196078f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.290196f, 0.278431f, 0.235294f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.286275f, 0.282353f, 0.243137f, 1.000000f);
+		colors[ImGuiCol_CheckMark] = ImVec4(0.650980f, 0.886275f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_SliderGrab] = ImVec4(0.976471f, 0.149020f, 0.447059f, 1.000000f);
+		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.650980f, 0.886275f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_Button] = ImVec4(0.243137f, 0.239216f, 0.196078f, 0.700000f);
+		colors[ImGuiCol_ButtonHovered] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_ButtonActive] = ImVec4(0.650980f, 0.886275f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_Header] = ImVec4(0.243137f, 0.239216f, 0.196078f, 0.800000f);
+		colors[ImGuiCol_HeaderHovered] = ImVec4(0.992157f, 0.592157f, 0.121569f, 0.800000f);
+		colors[ImGuiCol_HeaderActive] = ImVec4(0.650980f, 0.886275f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_Separator] = ImVec4(0.458824f, 0.443137f, 0.368627f, 0.600000f);
+		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_SeparatorActive] = ImVec4(0.650980f, 0.886275f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_ResizeGrip] = ImVec4(0.976471f, 0.149020f, 0.447059f, 0.200000f);
+		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.650980f, 0.886275f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_Tab] = ImVec4(0.243137f, 0.239216f, 0.196078f, 0.600000f);
+		colors[ImGuiCol_TabHovered] = ImVec4(0.290196f, 0.278431f, 0.235294f, 1.000000f);
+		colors[ImGuiCol_TabSelected] = ImVec4(0.286275f, 0.282353f, 0.243137f, 1.000000f);
+		colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_TabDimmed] = ImVec4(0.243137f, 0.239216f, 0.196078f, 0.300000f);
+		colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.243137f, 0.239216f, 0.196078f, 1.000000f);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.243137f, 0.239216f, 0.196078f, 1.000000f);
+		colors[ImGuiCol_DockingPreview] = ImVec4(0.976471f, 0.149020f, 0.447059f, 0.700000f);
+		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.152941f, 0.156863f, 0.133333f, 1.000000f);
+		colors[ImGuiCol_PlotLines] = ImVec4(0.976471f, 0.149020f, 0.447059f, 1.000000f);
+		colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_PlotHistogram] = ImVec4(0.976471f, 0.149020f, 0.447059f, 1.000000f);
+		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.976471f, 0.149020f, 0.447059f, 0.400000f);
+		colors[ImGuiCol_DragDropTarget] = ImVec4(0.992157f, 0.592157f, 0.121569f, 1.000000f);
+		colors[ImGuiCol_NavCursor] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.992157f, 0.592157f, 0.121569f, 0.900000f);
+		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.200000f);
+		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.350000f);
+		break;
+	case 11: // Gruvbox Dark
+		colors[ImGuiCol_Text] = ImVec4(0.921569f, 0.858824f, 0.698039f, 1.000000f);
+		colors[ImGuiCol_TextDisabled] = ImVec4(0.921569f, 0.858824f, 0.698039f, 0.500000f);
+		colors[ImGuiCol_WindowBg] = ImVec4(0.156863f, 0.156863f, 0.156863f, 1.000000f);
+		colors[ImGuiCol_ChildBg] = ImVec4(0.156863f, 0.156863f, 0.156863f, 0.000000f);
+		colors[ImGuiCol_PopupBg] = ImVec4(0.156863f, 0.156863f, 0.156863f, 0.950000f);
+		colors[ImGuiCol_Border] = ImVec4(0.313725f, 0.286275f, 0.270588f, 0.600000f);
+		colors[ImGuiCol_BorderShadow] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_FrameBg] = ImVec4(0.235294f, 0.219608f, 0.211765f, 0.900000f);
+		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.313725f, 0.286275f, 0.270588f, 1.000000f);
+		colors[ImGuiCol_FrameBgActive] = ImVec4(0.400000f, 0.360784f, 0.329412f, 1.000000f);
+		colors[ImGuiCol_TitleBg] = ImVec4(0.156863f, 0.156863f, 0.156863f, 1.000000f);
+		colors[ImGuiCol_TitleBgActive] = ImVec4(0.196078f, 0.188235f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.156863f, 0.156863f, 0.156863f, 1.000000f);
+		colors[ImGuiCol_MenuBarBg] = ImVec4(0.196078f, 0.188235f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.156863f, 0.156863f, 0.156863f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.235294f, 0.219608f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.313725f, 0.286275f, 0.270588f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.400000f, 0.360784f, 0.329412f, 1.000000f);
+		colors[ImGuiCol_CheckMark] = ImVec4(0.721569f, 0.733333f, 0.149020f, 1.000000f);
+		colors[ImGuiCol_SliderGrab] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.839216f, 0.364706f, 0.054902f, 1.000000f);
+		colors[ImGuiCol_Button] = ImVec4(0.235294f, 0.219608f, 0.211765f, 0.700000f);
+		colors[ImGuiCol_ButtonHovered] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_ButtonActive] = ImVec4(0.839216f, 0.364706f, 0.054902f, 1.000000f);
+		colors[ImGuiCol_Header] = ImVec4(0.235294f, 0.219608f, 0.211765f, 0.800000f);
+		colors[ImGuiCol_HeaderHovered] = ImVec4(0.980392f, 0.741176f, 0.184314f, 0.800000f);
+		colors[ImGuiCol_HeaderActive] = ImVec4(0.839216f, 0.364706f, 0.054902f, 1.000000f);
+		colors[ImGuiCol_Separator] = ImVec4(0.313725f, 0.286275f, 0.270588f, 0.600000f);
+		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_SeparatorActive] = ImVec4(0.839216f, 0.364706f, 0.054902f, 1.000000f);
+		colors[ImGuiCol_ResizeGrip] = ImVec4(0.996078f, 0.501961f, 0.098039f, 0.200000f);
+		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.839216f, 0.364706f, 0.054902f, 1.000000f);
+		colors[ImGuiCol_Tab] = ImVec4(0.235294f, 0.219608f, 0.211765f, 0.600000f);
+		colors[ImGuiCol_TabHovered] = ImVec4(0.313725f, 0.286275f, 0.270588f, 1.000000f);
+		colors[ImGuiCol_TabSelected] = ImVec4(0.400000f, 0.360784f, 0.329412f, 1.000000f);
+		colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_TabDimmed] = ImVec4(0.235294f, 0.219608f, 0.211765f, 0.300000f);
+		colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.235294f, 0.219608f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.235294f, 0.219608f, 0.211765f, 1.000000f);
+		colors[ImGuiCol_DockingPreview] = ImVec4(0.996078f, 0.501961f, 0.098039f, 0.700000f);
+		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.156863f, 0.156863f, 0.156863f, 1.000000f);
+		colors[ImGuiCol_PlotLines] = ImVec4(0.996078f, 0.501961f, 0.098039f, 1.000000f);
+		colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_PlotHistogram] = ImVec4(0.996078f, 0.501961f, 0.098039f, 1.000000f);
+		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.996078f, 0.501961f, 0.098039f, 0.400000f);
+		colors[ImGuiCol_DragDropTarget] = ImVec4(0.980392f, 0.741176f, 0.184314f, 1.000000f);
+		colors[ImGuiCol_NavCursor] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.980392f, 0.741176f, 0.184314f, 0.900000f);
+		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.200000f);
+		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.350000f);
+		break;
+	case 12: // Tokyo Night
+		colors[ImGuiCol_Text] = ImVec4(0.752941f, 0.792157f, 0.960784f, 1.000000f);
+		colors[ImGuiCol_TextDisabled] = ImVec4(0.752941f, 0.792157f, 0.960784f, 0.500000f);
+		colors[ImGuiCol_WindowBg] = ImVec4(0.101961f, 0.105882f, 0.149020f, 1.000000f);
+		colors[ImGuiCol_ChildBg] = ImVec4(0.101961f, 0.105882f, 0.149020f, 0.000000f);
+		colors[ImGuiCol_PopupBg] = ImVec4(0.101961f, 0.105882f, 0.149020f, 0.950000f);
+		colors[ImGuiCol_Border] = ImVec4(0.231373f, 0.258824f, 0.380392f, 0.600000f);
+		colors[ImGuiCol_BorderShadow] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_FrameBg] = ImVec4(0.141176f, 0.156863f, 0.231373f, 0.900000f);
+		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.184314f, 0.207843f, 0.286275f, 1.000000f);
+		colors[ImGuiCol_FrameBgActive] = ImVec4(0.231373f, 0.258824f, 0.380392f, 1.000000f);
+		colors[ImGuiCol_TitleBg] = ImVec4(0.101961f, 0.105882f, 0.149020f, 1.000000f);
+		colors[ImGuiCol_TitleBgActive] = ImVec4(0.086275f, 0.086275f, 0.117647f, 1.000000f);
+		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.101961f, 0.105882f, 0.149020f, 1.000000f);
+		colors[ImGuiCol_MenuBarBg] = ImVec4(0.086275f, 0.086275f, 0.117647f, 1.000000f);
+		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.101961f, 0.105882f, 0.149020f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.141176f, 0.156863f, 0.231373f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.184314f, 0.207843f, 0.286275f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.231373f, 0.258824f, 0.380392f, 1.000000f);
+		colors[ImGuiCol_CheckMark] = ImVec4(0.619608f, 0.807843f, 0.415686f, 1.000000f);
+		colors[ImGuiCol_SliderGrab] = ImVec4(0.478431f, 0.635294f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.733333f, 0.603922f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Button] = ImVec4(0.141176f, 0.156863f, 0.231373f, 0.700000f);
+		colors[ImGuiCol_ButtonHovered] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_ButtonActive] = ImVec4(0.733333f, 0.603922f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Header] = ImVec4(0.141176f, 0.156863f, 0.231373f, 0.800000f);
+		colors[ImGuiCol_HeaderHovered] = ImVec4(0.490196f, 0.811765f, 1.000000f, 0.800000f);
+		colors[ImGuiCol_HeaderActive] = ImVec4(0.733333f, 0.603922f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Separator] = ImVec4(0.231373f, 0.258824f, 0.380392f, 0.600000f);
+		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_SeparatorActive] = ImVec4(0.733333f, 0.603922f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_ResizeGrip] = ImVec4(0.478431f, 0.635294f, 0.968627f, 0.200000f);
+		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.733333f, 0.603922f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Tab] = ImVec4(0.141176f, 0.156863f, 0.231373f, 0.600000f);
+		colors[ImGuiCol_TabHovered] = ImVec4(0.184314f, 0.207843f, 0.286275f, 1.000000f);
+		colors[ImGuiCol_TabSelected] = ImVec4(0.231373f, 0.258824f, 0.380392f, 1.000000f);
+		colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_TabDimmed] = ImVec4(0.141176f, 0.156863f, 0.231373f, 0.300000f);
+		colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.141176f, 0.156863f, 0.231373f, 1.000000f);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.141176f, 0.156863f, 0.231373f, 1.000000f);
+		colors[ImGuiCol_DockingPreview] = ImVec4(0.478431f, 0.635294f, 0.968627f, 0.700000f);
+		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.101961f, 0.105882f, 0.149020f, 1.000000f);
+		colors[ImGuiCol_PlotLines] = ImVec4(0.478431f, 0.635294f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_PlotHistogram] = ImVec4(0.478431f, 0.635294f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.478431f, 0.635294f, 0.968627f, 0.400000f);
+		colors[ImGuiCol_DragDropTarget] = ImVec4(0.490196f, 0.811765f, 1.000000f, 1.000000f);
+		colors[ImGuiCol_NavCursor] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.490196f, 0.811765f, 1.000000f, 0.900000f);
+		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.200000f);
+		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.350000f);
+		break;
+	case 13: // Catppuccin Mocha
+		colors[ImGuiCol_Text] = ImVec4(0.803922f, 0.839216f, 0.956863f, 1.000000f);
+		colors[ImGuiCol_TextDisabled] = ImVec4(0.803922f, 0.839216f, 0.956863f, 0.500000f);
+		colors[ImGuiCol_WindowBg] = ImVec4(0.117647f, 0.117647f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_ChildBg] = ImVec4(0.117647f, 0.117647f, 0.180392f, 0.000000f);
+		colors[ImGuiCol_PopupBg] = ImVec4(0.117647f, 0.117647f, 0.180392f, 0.950000f);
+		colors[ImGuiCol_Border] = ImVec4(0.270588f, 0.278431f, 0.352941f, 0.600000f);
+		colors[ImGuiCol_BorderShadow] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_FrameBg] = ImVec4(0.192157f, 0.196078f, 0.266667f, 0.900000f);
+		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.270588f, 0.278431f, 0.352941f, 1.000000f);
+		colors[ImGuiCol_FrameBgActive] = ImVec4(0.345098f, 0.356863f, 0.439216f, 1.000000f);
+		colors[ImGuiCol_TitleBg] = ImVec4(0.117647f, 0.117647f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_TitleBgActive] = ImVec4(0.094118f, 0.094118f, 0.145098f, 1.000000f);
+		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.117647f, 0.117647f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_MenuBarBg] = ImVec4(0.094118f, 0.094118f, 0.145098f, 1.000000f);
+		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.117647f, 0.117647f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.192157f, 0.196078f, 0.266667f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.270588f, 0.278431f, 0.352941f, 1.000000f);
+		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.345098f, 0.356863f, 0.439216f, 1.000000f);
+		colors[ImGuiCol_CheckMark] = ImVec4(0.650980f, 0.890196f, 0.631373f, 1.000000f);
+		colors[ImGuiCol_SliderGrab] = ImVec4(0.537255f, 0.705882f, 0.980392f, 1.000000f);
+		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.796078f, 0.650980f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Button] = ImVec4(0.192157f, 0.196078f, 0.266667f, 0.700000f);
+		colors[ImGuiCol_ButtonHovered] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_ButtonActive] = ImVec4(0.796078f, 0.650980f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Header] = ImVec4(0.192157f, 0.196078f, 0.266667f, 0.800000f);
+		colors[ImGuiCol_HeaderHovered] = ImVec4(0.537255f, 0.862745f, 0.921569f, 0.800000f);
+		colors[ImGuiCol_HeaderActive] = ImVec4(0.796078f, 0.650980f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Separator] = ImVec4(0.270588f, 0.278431f, 0.352941f, 0.600000f);
+		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_SeparatorActive] = ImVec4(0.796078f, 0.650980f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_ResizeGrip] = ImVec4(0.537255f, 0.705882f, 0.980392f, 0.200000f);
+		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.796078f, 0.650980f, 0.968627f, 1.000000f);
+		colors[ImGuiCol_Tab] = ImVec4(0.192157f, 0.196078f, 0.266667f, 0.600000f);
+		colors[ImGuiCol_TabHovered] = ImVec4(0.270588f, 0.278431f, 0.352941f, 1.000000f);
+		colors[ImGuiCol_TabSelected] = ImVec4(0.345098f, 0.356863f, 0.439216f, 1.000000f);
+		colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_TabDimmed] = ImVec4(0.192157f, 0.196078f, 0.266667f, 0.300000f);
+		colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.192157f, 0.196078f, 0.266667f, 1.000000f);
+		colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.192157f, 0.196078f, 0.266667f, 1.000000f);
+		colors[ImGuiCol_DockingPreview] = ImVec4(0.537255f, 0.705882f, 0.980392f, 0.700000f);
+		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.117647f, 0.117647f, 0.180392f, 1.000000f);
+		colors[ImGuiCol_PlotLines] = ImVec4(0.537255f, 0.705882f, 0.980392f, 1.000000f);
+		colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_PlotHistogram] = ImVec4(0.537255f, 0.705882f, 0.980392f, 1.000000f);
+		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.537255f, 0.705882f, 0.980392f, 0.400000f);
+		colors[ImGuiCol_DragDropTarget] = ImVec4(0.537255f, 0.862745f, 0.921569f, 1.000000f);
+		colors[ImGuiCol_NavCursor] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.000000f);
+		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.537255f, 0.862745f, 0.921569f, 0.900000f);
+		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.200000f);
+		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.000000f, 0.000000f, 0.000000f, 0.350000f);
+		break;
 	default:
 		for (ImGuiCol i = 0; i < ImGuiCol_COUNT; i++)
 			config.get("STYLE", ImGui::GetStyleColorName(i), (float(&)[4])colors[i]);
@@ -2089,6 +2973,7 @@ void reshade::runtime::draw_gui()
 			s_reload_start_time = std::chrono::steady_clock::now();
 			s_reload_timing_active = true;
 			s_effect_compile_times.clear();
+			s_effect_compile_times_by_index.clear();
 			s_prev_effect_compiled.assign(_effects.size(), false);
 		}
 		else if (!is_now_loading && s_reload_timing_active && _reload_count != s_reload_recorded_count)
@@ -2117,7 +3002,6 @@ void reshade::runtime::draw_gui()
 
 			// === 从日志文件解析精确的编译耗时，覆盖内存跟踪的近似值 ===
 			{
-				std::error_code ec;
 				std::filesystem::path log_path = global_config().path();
 				log_path.replace_extension(L".log");
 
@@ -2155,6 +3039,12 @@ void reshade::runtime::draw_gui()
 				}
 			}
 		}
+		// 构建按效果索引的编译耗时数组：仅在重载完成时执行一次，读取端即可 O(1) 免字符串分配
+		s_effect_compile_times_by_index.assign(_effects.size(), 0.0f);
+		for (size_t i = 0; i < _effects.size(); ++i)
+			if (const auto compile_it = s_effect_compile_times.find(_effects[i].source_file.filename().u8string());
+				compile_it != s_effect_compile_times.end())
+				s_effect_compile_times_by_index[i] = compile_it->second;
 		else if (is_now_loading && s_reload_timing_active)
 		{
 			// 加载过程中：逐帧检测每个效果文件的编译状态变化
@@ -2412,13 +3302,24 @@ void reshade::runtime::draw_gui()
 			const float progress = _effects.size() > 0
 				? std::clamp(static_cast<float>(_effects.size() - _reload_remaining_effects) / static_cast<float>(_effects.size()), 0.0f, 1.0f)
 				: 0.0f;
+			const bool jt_has_detail = _reload_remaining_effects != 0 && _reload_remaining_effects != std::numeric_limits<size_t>::max();
+			std::string jt_detail;
+			if (jt_has_detail)
+			{
+				const float jt_elapsed = s_reload_timing_active
+					? std::chrono::duration_cast<std::chrono::duration<float>>(std::chrono::steady_clock::now() - s_reload_start_time).count()
+					: 0.0f;
+				jt_detail = zm_build_load_detail(_effects.size(), _reload_remaining_effects.load(), jt_elapsed);
+			}
 			if (!load_logo_texture(_device, _graphics_queue))
 			{
 				imgui::spinner(progress, 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
+				if (jt_has_detail)
+					ImGui::TextUnformatted(jt_detail.c_str());
 			}
 			else
 			{
-				draw_loading_logo(progress);
+				draw_loading_logo(progress, false, jt_has_detail ? jt_detail.c_str() : nullptr);
 			}
 		}
 		else
@@ -2440,6 +3341,13 @@ void reshade::runtime::draw_gui()
 					"Compiling (%zu effects remaining) ... "
 					"This might take a while. The application could become unresponsive for some time."),
 					_reload_remaining_effects.load());
+
+				// 编译进度细分
+				const float jt_elapsed = s_reload_timing_active
+					? std::chrono::duration_cast<std::chrono::duration<float>>(std::chrono::steady_clock::now() - s_reload_start_time).count()
+					: 0.0f;
+				const std::string jt_detail = zm_build_load_detail(_effects.size(), _reload_remaining_effects.load(), jt_elapsed);
+				ImGui::TextUnformatted(jt_detail.c_str());
 			}
 			else
 			{
@@ -2719,6 +3627,19 @@ void reshade::runtime::draw_gui()
 			ImGuiWindowFlags_NoFocusOnAppearing |
 			ImGuiWindowFlags_NoBringToFrontOnFocus |
 			ImGuiWindowFlags_NoBackground);
+		// 界面背景图：需要时重载/加载，并在 Viewport 底层铺满绘制
+		if (s_bg_reload_needed)
+		{
+			s_bg_reload_needed = false;
+			if (s_bg_srv != 0) { _device->destroy_resource_view(s_bg_srv); s_bg_srv = {}; }
+			if (s_bg_tex != 0) { _device->destroy_resource(s_bg_tex); s_bg_tex = {}; }
+			s_bg_image_load_failed = false;
+		}
+		if (!s_bg_image_path.empty() && s_bg_srv.handle == 0 && !s_bg_image_load_failed)
+		{
+			if (!load_background_texture(_device, _graphics_queue))
+				s_bg_image_load_failed = true;
+		}
 		ImGui::DockSpace(root_space_id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
 		ImGui::End();
 
@@ -2729,7 +3650,10 @@ void reshade::runtime::draw_gui()
 		for (const std::pair<std::string, void(runtime:: *)()> &widget : overlay_callbacks)
 		{
 			if (ImGui::Begin(widget.first.c_str(), nullptr, ImGuiWindowFlags_NoFocusOnAppearing)) // No focus so that window state is preserved between opening/closing the GUI
+			{
+				draw_background_image_in_window();
 				(this->*widget.second)();
+			}
 			ImGui::End();
 		}
 
@@ -2738,6 +3662,7 @@ void reshade::runtime::draw_gui()
 			if (ImGui::Begin(_("Edit###editor"), nullptr, ImGuiWindowFlags_NoFocusOnAppearing) &&
 				ImGui::BeginTabBar("editor_tabs"))
 			{
+				draw_background_image_in_window();
 				for (auto it = _editors.begin(); it != _editors.end();)
 				{
 					std::string title = it->entry_point_name.empty() ? it->file_path.filename().u8string() : it->entry_point_name;
@@ -2783,7 +3708,10 @@ void reshade::runtime::draw_gui()
 					continue;
 
 				if (ImGui::Begin(widget.title.c_str(), nullptr, ImGuiWindowFlags_NoFocusOnAppearing))
+				{
+					draw_background_image_in_window();
 					widget.callback(this);
+				}
 				ImGui::End();
 			}
 		}
@@ -3236,13 +4164,18 @@ void reshade::runtime::draw_gui_home()
 		const float progress = _effects.size() > 0
 			? std::clamp(static_cast<float>(_effects.size() - _reload_remaining_effects) / static_cast<float>(_effects.size()), 0.0f, 1.0f)
 			: 0.0f;
+		const float jt_elapsed_b = s_reload_timing_active
+			? std::chrono::duration_cast<std::chrono::duration<float>>(std::chrono::steady_clock::now() - s_reload_start_time).count()
+			: 0.0f;
+		const std::string jt_detail_b = zm_build_load_detail(_effects.size(), _reload_remaining_effects.load(), jt_elapsed_b);
 		if (!load_logo_texture(_device, _graphics_queue))
 		{
 			imgui::spinner(progress, 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
+			ImGui::TextUnformatted(jt_detail_b.c_str());
 		}
 		else
 		{
-			draw_loading_logo(progress, true);
+			draw_loading_logo(progress, true, jt_detail_b.c_str());
 		}
 		return;
 	}
@@ -3306,7 +4239,9 @@ void reshade::runtime::draw_gui_home()
 					pt.x, pt.y,
 					(int)search_width, (int)search_height,
 					font_path.empty() ? nullptr : font_path.c_str(),
-					(int)(_font_size * _imgui_context->Style.FontScaleMain));
+					(int)(_font_size * _imgui_context->Style.FontScaleMain),
+					ime_opaque_bg_from_u32(search_bg),
+					ime_text_color_from_style());
 			}
 		}
 
@@ -3350,14 +4285,99 @@ void reshade::runtime::draw_gui_home()
 		{
 			_effects_expanded_state = 3;
 
+			// 将过滤串按空白拆分为多个关键词：空格分隔为 AND，前缀 '!' 表示排除
+			std::vector<std::string_view> filter_terms_positive;
+			std::vector<std::string_view> filter_terms_negative;
+			{
+				std::string_view rest(_effect_filter);
+				while (!rest.empty())
+				{
+					const size_t sp = rest.find_first_of(" \t");
+					std::string_view token = rest.substr(0, sp);
+					if (!token.empty())
+					{
+						if (token.front() == '!')
+						{
+							token.remove_prefix(1);
+							if (!token.empty())
+								filter_terms_negative.push_back(token);
+						}
+						else
+						{
+							filter_terms_positive.push_back(token);
+						}
+					}
+					if (sp == std::string_view::npos)
+						break;
+					rest.remove_prefix(sp + 1);
+				}
+			}
+			const bool filter_active = !filter_terms_positive.empty() || !filter_terms_negative.empty();
+
+			// 预生成各语言的本地化标签名(ui_label_xx)，避免在技巧循环中重复拼接字符串
+			std::vector<std::string> ui_label_keys;
+			#if RESHADE_LOCALIZATION
+			if (filter_active)
+			{
+				for (const std::string &lang : resources::get_languages())
+				{
+					if (!lang.empty())
+						ui_label_keys.push_back("ui_label_" + lang);
+				}
+			}
+			#endif
+
+			// 判断单个关键词是否命中某技巧（原始标签 / 各语言本地化标签 / 效果文件名）
+			const auto technique_matches_term = [this, &ui_label_keys](const technique &tech, const std::string_view label, const std::string_view term) -> bool
+			{
+				if (string_contains(label, term))
+					return true;
+				for (const std::string &key : ui_label_keys)
+				{
+					if (string_contains(tech.annotation_as_string(key), term))
+						return true;
+				}
+				return string_contains(_effects[tech.effect_index].source_file.filename().u8string(), term);
+			};
+
+			std::vector<std::string> filter_excluded;
 			for (technique &tech : _techniques)
 			{
 				std::string_view label = tech.annotation_as_string("ui_label");
 				if (label.empty())
 					label = tech.name;
 
-				tech.hidden = tech.annotation_as_int("hidden") != 0 || !(string_contains(label, _effect_filter) || string_contains(_effects[tech.effect_index].source_file.filename().u8string(), _effect_filter));
+				bool filter_matched = !filter_active;
+				if (filter_active)
+				{
+					// 所有正向关键词都需命中
+					filter_matched = true;
+					for (const std::string_view term : filter_terms_positive)
+					{
+						if (!technique_matches_term(tech, label, term))
+						{
+							filter_matched = false;
+							break;
+						}
+					}
+					// 任一排除关键词命中则过滤掉
+					if (filter_matched)
+					{
+						for (const std::string_view term : filter_terms_negative)
+						{
+							if (technique_matches_term(tech, label, term))
+							{
+								filter_matched = false;
+								break;
+							}
+						}
+					}
+				}
+
+				if (filter_active && !filter_matched)
+					filter_excluded.push_back(tech.name);
 			}
+			s_filter_excluded_techs = std::move(filter_excluded);
 		}
 
 		ImGui::SameLine();
@@ -3443,7 +4463,6 @@ void reshade::runtime::draw_gui_home()
 				if (!s_show_enabled_only)
 				{
 					apply_group_mode();
-					s_pending_hide_techs.clear();
 				}
 				save_config();
 			}
@@ -3684,6 +4703,180 @@ void reshade::runtime::draw_gui_home()
 		}
 	}
 }
+
+// === 配置文件位置（游戏 exe 目录下的 ReShadePath.ini 引导文件） ===
+
+// 引导文件路径统一由 'get_config_guide_path' 产出（定义在 dll_main.cpp），读取与写入共用同一函数，
+// 避免两处各自拼路径导致「设置看起来保存了、重启后不生效」的错位故障。
+
+/// 目标目录是否可写：在目标目录创建一个临时文件再删除。
+/// 只有游戏目录被安装到受保护位置（如 Program Files）时才会失败，此时写入会回退到 DLL 目录。
+static bool is_directory_writable(const std::filesystem::path &dir)
+{
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+
+	const std::filesystem::path probe = dir / (L".reshade_write_probe_" + std::to_wstring(GetCurrentProcessId()));
+	const HANDLE handle = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+	if (handle == INVALID_HANDLE_VALUE)
+		return false;
+
+	CloseHandle(handle);
+	std::filesystem::remove(probe, ec);
+	return true;
+}
+
+/// 以显式 UTF-8（无 BOM）字节写入引导文件，用于库写入回读失败时的兜底。
+/// 先写同目录临时文件再原子替换，避免异常中断留下半截文件。
+static bool write_guide_bytes(const std::filesystem::path &guide_path, int mode, const std::filesystem::path &base_path)
+{
+	const std::string data = "[General]\r\nConfigMode=" + std::to_string(mode) + "\r\nBasePath=" +
+		(base_path.empty() ? std::string() : base_path.u8string()) + "\r\n";
+
+	std::filesystem::path temp_path = guide_path;
+	temp_path += L".tmp";
+
+	{
+		const HANDLE handle = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle == INVALID_HANDLE_VALUE)
+			return false;
+
+		DWORD written = 0;
+		const bool ok = WriteFile(handle, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) != FALSE && written == data.size();
+		FlushFileBuffers(handle);
+		CloseHandle(handle);
+
+		if (!ok)
+		{
+			std::error_code remove_ec;
+			std::filesystem::remove(temp_path, remove_ec);
+			return false;
+		}
+	}
+
+	if (!MoveFileExW(temp_path.c_str(), guide_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	{
+		std::error_code remove_ec;
+		std::filesystem::remove(temp_path, remove_ec);
+		return false;
+	}
+
+	return true;
+}
+
+// 最近一次写入是否回退到了 DLL 目录（游戏目录不可写时），供设置页提示实际生效位置
+static bool s_config_guide_fallback = false;
+
+/// 将配置模式与自定义路径写回引导文件，并在写完后回读确认。
+/// 文件只保留 'ConfigMode' 与 'BasePath' 两个键，不写任何注释行：'ini_file::save' 会整体重写文件并丢弃注释，
+/// 因此模式语义的说明由设置页控件文案、tooltip 与启动日志承担，不再依赖文件内文字。
+/// 写入后立刻用独立实例回读：一旦写入失败，就在当次会话以 error 日志暴露，而不是留到下次启动变成无声的不加载。
+static bool save_config_guide_file(int mode, const std::filesystem::path &base_path)
+{
+	// 必须与读取同源：任何一处改用 base path 或 _config_path 的父目录，都会在模式 0 阶段被掩盖
+	const std::filesystem::path guide_path = get_config_guide_path();
+
+	// 游戏目录不可写（受保护安装位置）时回退到 DLL 目录，保证设置至少存得下来
+	const bool guide_writable = is_directory_writable(guide_path.parent_path());
+	const std::filesystem::path write_path = guide_writable ? guide_path : (g_reshade_dll_path.parent_path() / L"ReShadePath.ini");
+	s_config_guide_fallback = !guide_writable;
+
+	{
+		// 'set' 会把文件标记为已修改，'save' 随后整体重写
+		reshade::ini_file guide(write_path);
+		guide.set("General", "ConfigMode", mode);
+		// BasePath 为空时写入空字符串而非省略该键，保证文件结构稳定、便于人工排查
+		guide.set("General", "BasePath", base_path.empty() ? std::string() : base_path.u8string());
+		guide.save();
+	}
+
+	int check_mode = -1;
+	const reshade::ini_file verify(write_path);
+	if (verify.get("General", "ConfigMode", check_mode) && check_mode == mode)
+		return true;
+
+	if (!write_guide_bytes(write_path, mode, base_path))
+	{
+		reshade::log::message(reshade::log::level::error,
+			"Failed to write configuration guide file '%s'!", write_path.u8string().c_str());
+		return false;
+	}
+
+	return true;
+}
+
+static int  s_config_mode = -1;                        // -1 = 尚未从引导文件读取
+static std::filesystem::path s_config_base_path;       // 模式 2 的自定义路径
+static bool s_config_guide_missing = true;             // 引导文件当前是否存在
+
+/// 首次进入设置页时从引导文件读取状态（仅在 s_config_mode < 0 时调用）。
+static void load_config_guide_state()
+{
+	const std::filesystem::path guide_path = get_config_guide_path();
+
+	std::error_code ec;
+	s_config_guide_missing = !std::filesystem::exists(guide_path, ec);
+
+	int mode = 0;
+	std::string base_path;
+	{
+		const reshade::ini_file guide(guide_path);
+		guide.get("General", "ConfigMode", mode);
+		guide.get("General", "BasePath", base_path);
+	}
+
+	s_config_mode = (mode >= 0 && mode <= 2) ? mode : 0;
+	s_config_base_path = base_path.empty() ? std::filesystem::path() : std::filesystem::u8path(base_path);
+}
+
+
+/// 计算某个模式在下一次启动时实际使用的配置根目录（返回空路径表示无法确定或目录无效）。
+static std::filesystem::path resolve_config_mode_base_path(int mode, const std::filesystem::path &base_path)
+{
+	if (mode == 0)
+		return g_target_executable_path.parent_path(); // 跟随游戏目录
+	if (mode == 1)
+		return g_reshade_dll_path.parent_path();       // 跟随 DLL 目录
+
+	if (mode == 2)
+	{
+		if (base_path.empty())
+			return {};
+
+		// 'resolve_path' 以非常量引用就地解析，因此这里必须是可修改的局部变量
+		std::error_code ec;
+		std::filesystem::path custom_path = base_path;
+		if (resolve_path(custom_path, ec, g_reshade_dll_path.parent_path()) && std::filesystem::is_directory(custom_path, ec))
+			return custom_path;
+	}
+
+	return {};
+}
+
+/// 目标位置还没有 ReShade.ini 时，先把当前生效的配置复制过去。
+/// 切换模式后首次启动时，新目录若没有配置文件，效果搜索路径会为空（加载不出任何效果），
+/// 因此这里主动补一份，保证「重启后即生效」而不是要启动两次。
+static void seed_config_ini_for_mode(int mode, const std::filesystem::path &base_path)
+{
+	const std::filesystem::path target_base = resolve_config_mode_base_path(mode, base_path);
+	if (target_base.empty())
+		return;
+
+	std::error_code ec;
+	const std::filesystem::path target_ini = target_base / L"ReShade.ini";
+	if (std::filesystem::exists(target_ini, ec))
+		return; // 已存在则绝不覆盖用户现有配置
+
+	// 先把当前会话的配置整体落盘一次：既刷新尚未写出的改动，也能在源文件尚不存在时把它创建出来
+	reshade::global_config().save();
+
+	const std::filesystem::path source_ini = reshade::global_config().path();
+	if (source_ini == target_ini || !std::filesystem::exists(source_ini, ec))
+		return;
+
+	std::filesystem::copy_file(source_ini, target_ini, std::filesystem::copy_options::skip_existing, ec);
+}
+
 void reshade::runtime::draw_gui_settings()
 {
 	if (ImGui::Button(ICON_FK_FOLDER " " + _("Open base folder in explorer"), ImVec2(ImGui::GetContentRegionAvail().x, 0)))
@@ -3922,6 +5115,34 @@ void reshade::runtime::draw_gui_settings()
 
 		modified |= ImGui::Checkbox("显示效果的文件名", &s_show_filename_in_list);
 		ImGui::SetItemTooltip("取消勾选时，列表仅显示效果名称，文件名可通过右键菜单查看。");
+		if (ImGui::Checkbox("显示效果耗时", &s_show_time_stats))
+			modified = true;
+		ImGui::SetItemTooltip("开启后显示每个效果的编译耗时，关闭可精简界面。");
+		ImGui::Spacing();
+	ImGui::TextUnformatted("界面背景图");
+	ImGui::Separator();
+	if (imgui::file_input_box("背景图片", nullptr, s_bg_image_path, _file_selection_path, { L".png", L".jpg", L".jpeg", L".bmp", L".tga", L".gif" }))
+	{
+		modified = true;
+		s_bg_reload_needed = true;
+	}
+	ImGui::SetItemTooltip("选择图片作为 overlay 界面背景；路径留空则不使用自定义背景图。");
+	if (s_bg_image_path.empty())
+	{
+		ImGui::TextDisabled("未选择背景图，当前使用默认外观。");
+	}
+	else
+	{
+		modified |= ImGui::Combo("自适应模式", &s_bg_image_mode, "拉伸\0适应\0填充\0平铺\0");
+		ImGui::SetItemTooltip("拉伸：铺满面板（可能变形）；适应：完整显示并留边；填充：裁剪铺满；平铺：按原始尺寸重复。");
+		if (s_bg_image_mode == 3)
+			modified |= ImGui::SliderFloat("平铺缩放", &s_bg_tile_scale, 0.1f, 4.0f, "%.2f");
+		modified |= ImGui::SliderFloat("背景不透明度", &s_bg_image_opacity, 0.0f, 1.0f, "%.2f");
+		modified |= ImGui::SliderFloat("水平偏移", &s_bg_offset_x, -2000.0f, 2000.0f, "%.0f px");
+		ImGui::SetItemTooltip("正值右移，负值左移。");
+		modified |= ImGui::SliderFloat("垂直偏移", &s_bg_offset_y, -2000.0f, 2000.0f, "%.0f px");
+		ImGui::SetItemTooltip("正值下移，负值上移。");
+	}
 
 		if (_effect_load_skipping)
 			modified |= ImGui::Checkbox(_("Show \"Force load all effects\" button"), &_show_force_load_effects_button);
@@ -3929,7 +5150,7 @@ void reshade::runtime::draw_gui_settings()
 		modified |= ImGui::Checkbox(_("Group effect files with tabs instead of a tree"), &_variable_editor_tabs);
 
 #pragma region Style
-		if (ImGui::Combo(_("Global style"), &_style_index, "Dark\0Light\0Default\0Custom Simple\0Custom Advanced\0Solarized Dark\0Solarized Light\0"))
+		if (ImGui::Combo(_("Global style"), &_style_index, "Dark\0Light\0Default\0Custom Simple\0Custom Advanced\0Solarized Dark\0Solarized Light\0Light Pink\0Nord\0Dracula\0Monokai\0Gruvbox Dark\0Tokyo Night\0Catppuccin Mocha\0"))
 		{
 			modified = true;
 			load_custom_style();
@@ -4129,6 +5350,81 @@ void reshade::runtime::draw_gui_settings()
 		}
 	}
 
+
+	// === 配置文件位置（写入游戏 exe 目录下的 ReShadePath.ini 引导文件，不参与预设保存逻辑） ===
+	if (ImGui::CollapsingHeader("配置文件位置"))
+	{
+		if (s_config_mode < 0)
+			load_config_guide_state();
+
+		const char *config_mode_items =
+			"跟随游戏目录（官方默认）\0"
+			"跟随 DLL 目录（便携模式）\0"
+			"自定义路径\0";
+		if (ImGui::Combo("配置模式", &s_config_mode, config_mode_items))
+		{
+			// 选中值即时写回引导文件的 ConfigMode
+			// 写入后回读确认，失败时文件可能未落盘，仍按「引导文件不存在」提示
+			s_config_guide_missing = !save_config_guide_file(s_config_mode, s_config_base_path);
+
+			// 新位置若还没有 ReShade.ini，先把当前生效的配置补一份过去，
+			// 否则重启后首次启动该目录缺少配置文件，会加载不出效果
+			seed_config_ini_for_mode(s_config_mode, s_config_base_path);
+		}
+		ImGui::SetItemTooltip(
+			"配置文件（ReShade.ini）、日志与预设的存放位置。\n"
+			"引导文件：%s", get_config_guide_path().u8string().c_str());
+
+		if (s_config_mode == 2)
+		{
+			ImGui::Indent();
+
+			// 与文件内其它路径设置项保持一致：直接使用原生的目录选择控件，不再自绘 Shell 对话框
+			// 'directory_input_box' 不负责拼接绝对路径，相对路径在此按 DLL 目录补全后写入引导文件，
+			// 与 'get_base_path' 中 'resolve_path(..., reshade_dll_parent_path)' 的解析基准严格对齐
+			if (s_config_base_path.empty())
+				s_config_base_path = g_reshade_base_path;
+
+			if (imgui::directory_input_box("自定义路径", s_config_base_path, _file_selection_path))
+			{
+				std::filesystem::path write_path = s_config_base_path;
+				if (!write_path.empty() && write_path.is_relative())
+					write_path = (g_reshade_dll_path.parent_path() / write_path).lexically_normal();
+
+				// 写入后回读确认，失败时文件可能未落盘，仍按「引导文件不存在」提示
+				s_config_guide_missing = !save_config_guide_file(2, write_path);
+
+				// 新位置若还没有 ReShade.ini，先把当前生效的配置补一份过去，
+				// 否则重启后首次启动该目录缺少配置文件，会加载不出效果
+				seed_config_ini_for_mode(2, write_path);
+			}
+			ImGui::SetItemTooltip("配置、日志与预设的存放目录。相对路径以 DLL 目录为基准解析。目录需包含 ReShade\\Shaders、ReShade\\Textures、Presets 等子目录。");
+
+			// 目录校验提示：无效目录在下次加载时会被静默回退到默认逻辑
+			std::error_code check_ec;
+			if (s_config_base_path.empty())
+				ImGui::TextColored(COLOR_YELLOW, "尚未选择目录，当前回退为默认位置：%s", g_reshade_base_path.u8string().c_str());
+			else if (!std::filesystem::is_directory(s_config_base_path, check_ec))
+				ImGui::TextColored(COLOR_YELLOW, "目录不存在或不是有效目录，将回退为默认位置：%s", g_reshade_base_path.u8string().c_str());
+			else
+				ImGui::TextUnformatted("目录有效。");
+
+			ImGui::Unindent();
+		}
+
+		if (s_config_guide_fallback)
+			ImGui::TextColored(COLOR_YELLOW, "游戏目录不可写，引导文件已改写至 DLL 目录：%s", (g_reshade_dll_path.parent_path() / L"ReShadePath.ini").u8string().c_str());
+
+		if (s_config_guide_missing)
+			ImGui::TextColored(COLOR_YELLOW, "引导文件尚不存在，将在修改本页设置后自动创建：%s", get_config_guide_path().u8string().c_str());
+
+		ImGui::Spacing();
+		ImGui::TextColored(COLOR_YELLOW, "更改将在重新注入/重启游戏后生效（配置根路径无法在运行期热切换）。");
+		ImGui::TextUnformatted("自定义目录需包含 ReShade\\Shaders、ReShade\\Textures、Presets 等子目录，否则相对路径解析会失败。");
+
+		ImGui::Spacing();
+	}
+
 	if (modified)
 		save_config();
 	if (modified_custom_style)
@@ -4156,8 +5452,19 @@ void reshade::runtime::draw_gui_statistics()
 	{
 		_gather_gpu_statistics = true;
 
-		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-		ImGui::PlotLines("##framerate",
+		// #7 性能摘要：FPS + 帧时（按 16.7/33.3ms 阈值着色，颜色随帧时变化）
+			{
+				const float jt_fps = ImGui::GetIO().Framerate;
+				const float jt_ft = jt_fps > 0.0f ? 1000.0f / jt_fps : 0.0f;
+				ImGui::Text(_("%.1f FPS"), jt_fps);
+				ImGui::SameLine();
+				const ImVec4 jt_ft_col = jt_ft > 33.3f
+					? ImVec4(0.90f, 0.35f, 0.35f, 1.0f)
+					: (jt_ft > 16.7f ? ImVec4(0.90f, 0.75f, 0.30f, 1.0f) : ImVec4(0.45f, 0.80f, 0.45f, 1.0f));
+				ImGui::TextColored(jt_ft_col, _("| %.2f ms/frame"), jt_ft);
+			}
+			ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+			ImGui::PlotLines("##framerate",
 			_imgui_context->FramerateSecPerFrame, static_cast<int>(std::size(_imgui_context->FramerateSecPerFrame)),
 			_imgui_context->FramerateSecPerFrameIdx,
 			nullptr,
@@ -6002,7 +7309,6 @@ void reshade::runtime::draw_technique_editor()
 	{
 		s_last_reload_for_hidden = _reload_count;
 		s_user_hidden_techs.clear();
-		s_pending_hide_techs.clear();
 	}
 
 	std::vector<tech_render_cmd> commands;
@@ -6010,17 +7316,15 @@ void reshade::runtime::draw_technique_editor()
 
 	auto should_show = [](const technique &tech, const effect &effect) {
 		if (!effect.compiled) return false;
+		// 过滤框排除的着色器：跨帧持久，不依赖被污染的 tech.hidden
+		if (std::find(s_filter_excluded_techs.begin(), s_filter_excluded_techs.end(), tech.name) != s_filter_excluded_techs.end()) return false;
 		bool hidden_by_ann = tech.annotation_as_int("hidden") != 0;
 		bool hidden_by_user = std::find(s_user_hidden_techs.begin(), s_user_hidden_techs.end(), tech.name) != s_user_hidden_techs.end();
 		if ((hidden_by_ann || hidden_by_user) && !s_show_hidden) return false;
 		if (tech.hidden && !hidden_by_ann && !hidden_by_user) return false;
 		if (s_show_enabled_only && !tech.enabled)
-		{
-			// 取消勾选后延迟隐藏：效果重载后才真正从列表移除
-			if (std::find(s_pending_hide_techs.begin(), s_pending_hide_techs.end(), tech.name) != s_pending_hide_techs.end())
-				return true;
+			// 取消勾选后立即隐藏，不再依赖效果重载
 			return false;
-		}
 		return true;
 		};
 
@@ -6039,7 +7343,7 @@ void reshade::runtime::draw_technique_editor()
 			// 统计总数（在 should_show 过滤之前，仅排除隐藏的）
 			bool hidden_by_ann = tech.annotation_as_int("hidden") != 0;
 			bool hidden_by_user = std::find(s_user_hidden_techs.begin(), s_user_hidden_techs.end(), tech.name) != s_user_hidden_techs.end();
-			if (!((hidden_by_ann || hidden_by_user) && !s_show_hidden) && !(tech.hidden && !hidden_by_ann && !hidden_by_user))
+			if (std::find(s_filter_excluded_techs.begin(), s_filter_excluded_techs.end(), tech.name) == s_filter_excluded_techs.end() && !((hidden_by_ann || hidden_by_user) && !s_show_hidden) && !(tech.hidden && !hidden_by_ann && !hidden_by_user))
 			{
 				// 该着色器应计入总数，解析组标签路径并递增每个节点的 total_all_count
 				std::string group_str(get_localized_annotation(tech, "ui_group", _current_language));
@@ -6141,12 +7445,19 @@ void reshade::runtime::draw_technique_editor()
 			}
 		}
 
-		// 按字母 a-z 排序分组（递归），空名组不参与排序
+	// 分组排序（递归）：自定义顺序优先，其余保持稳定顺序，空名组不参与排序
 		std::function<void(std::vector<tech_group_node> &)> sort_groups_recursive = [&](std::vector<tech_group_node> &nodes) {
 			std::stable_sort(nodes.begin(), nodes.end(), [](const tech_group_node &a, const tech_group_node &b) {
 				if (a.name == "未分组") return false;
 				if (b.name == "未分组") return true;
-				return a.name < b.name;
+				auto ia = std::find(s_group_order.begin(), s_group_order.end(), a.name);
+				auto ib = std::find(s_group_order.begin(), s_group_order.end(), b.name);
+				const bool ha = ia != s_group_order.end();
+				const bool hb = ib != s_group_order.end();
+				if (ha && hb) return ia < ib;   // 两个都在自定义顺序中：按用户顺序
+				if (ha) return true;            // 已排序的排在未排序前
+				if (hb) return false;
+			return false;                   // 均未自定义：保持稳定顺序（取消字母排序，避免与拖动排序冲突）
 			});
 			for (auto &node : nodes)
 				sort_groups_recursive(node.children);
@@ -6200,16 +7511,35 @@ void reshade::runtime::draw_technique_editor()
 		{
 			if (cmd.type == 0) // group_open
 			{
-				std::string id_str = cmd.name + "###techgroup" + std::to_string(cmd.uid);
+				std::string id_str = tech_group_id(cmd.name, cmd.uid);
 				ImGuiID id = ImGui::GetID(id_str.c_str());
 				bool should_open = (s_group_action == 1) || (s_group_action == 3 && cmd.has_enabled);
 				ImGui::GetStateStorage()->SetInt(id, should_open ? 1 : 0);
+				// 同步持久化的折叠集合（展开=移除，收起=加入）
+				if (should_open)
+					s_collapsed_groups.erase(std::remove(s_collapsed_groups.begin(), s_collapsed_groups.end(), cmd.name), s_collapsed_groups.end());
+				else if (std::find(s_collapsed_groups.begin(), s_collapsed_groups.end(), cmd.name) == s_collapsed_groups.end())
+					s_collapsed_groups.push_back(cmd.name);
 				ImGui::PushOverrideID(id);
 			}
 			else if (cmd.type == 1) // group_close
 				ImGui::PopID();
 		}
 		s_group_action = 0;
+	}
+
+	// 折叠集合本帧有变更时保存配置
+	// 分组顺序本帧有变更时保存配置
+	if (s_group_order_dirty)
+	{
+		s_group_order_dirty = false;
+		save_config();
+	}
+
+	if (s_collapsed_groups_dirty)
+	{
+		s_collapsed_groups_dirty = false;
+		save_config();
 	}
 
 	std::vector<bool> open_stack;
@@ -6234,7 +7564,7 @@ void reshade::runtime::draw_technique_editor()
 				}
 				if (contains_target)
 				{
-					std::string id_str = cmd.name + "###techgroup" + std::to_string(cmd.uid);
+					std::string id_str = tech_group_id(cmd.name, cmd.uid);
 					ImGuiID id = ImGui::GetID(id_str.c_str());
 					ImGui::GetStateStorage()->SetInt(id, 1); // 强制展开该分组
 				}
@@ -6254,10 +7584,82 @@ void reshade::runtime::draw_technique_editor()
 			if (parent_all_open && (_effects_expanded_state & 1))
 				ImGui::SetNextItemOpen((_effects_expanded_state >> 1) != 0);
 
-			bool open = parent_all_open && ImGui::TreeNodeEx(
-	(cmd.name + "###techgroup" + std::to_string(cmd.uid)).c_str(),
-	ImGuiTreeNodeFlags_DefaultOpen);
+				// 组折叠持久化：已记录为折叠的组强制收起（按稳定组名，不依赖每帧变化的 uid）
+				if (parent_all_open && std::find(s_collapsed_groups.begin(), s_collapsed_groups.end(), cmd.name) != s_collapsed_groups.end())
+					ImGui::SetNextItemOpen(false, ImGuiCond_Always);
 
+			// 取消分组头悬停高亮状态（透明色覆盖 Header 风格，基础外观不变）
+			ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
+			ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
+			bool open = parent_all_open && ImGui::TreeNodeEx(
+	tech_group_id(cmd.name, cmd.uid),
+	ImGuiTreeNodeFlags_DefaultOpen);
+			ImGui::PopStyleColor(2);
+			// 记录用户的展开/收起操作并持久化（组名稳定，故跨重启有效）
+			if (parent_all_open && ImGui::IsItemToggledOpen())
+			{
+				if (open)
+					s_collapsed_groups.erase(std::remove(s_collapsed_groups.begin(), s_collapsed_groups.end(), cmd.name), s_collapsed_groups.end());
+				else if (std::find(s_collapsed_groups.begin(), s_collapsed_groups.end(), cmd.name) == s_collapsed_groups.end())
+					s_collapsed_groups.push_back(cmd.name);
+				s_collapsed_groups_dirty = true;
+			}
+
+
+			// 分组拖动排序：把分组头作为拖拽源；放下时调整自定义顺序并持久化
+			if (parent_all_open)
+			{
+				if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover))
+				{
+					ImGui::SetDragDropPayload("TECH_GROUP", cmd.name.c_str(), cmd.name.size() + 1);
+					ImGui::TextUnformatted(cmd.name.c_str());
+					ImGui::EndDragDropSource();
+				}
+				if (ImGui::BeginDragDropTarget())
+				{
+					if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("TECH_GROUP"))
+					{
+						const char *src = static_cast<const char *>(payload->Data);
+						if (src != nullptr && cmd.name != src)
+						{
+														// 依据当前显示顺序重建分组顺序：确保向下/向上拖动都落到目标正确一侧
+							// “未分组”始终置底，不参与拖动排序
+							if (src != nullptr && cmd.name != src && cmd.name != "未分组" && std::string(src) != "未分组")
+							{
+														std::vector<std::string> order_now;
+														for (const auto &c : commands)
+														{
+																					if (c.type == 0 && !c.name.empty() && c.name != "未分组")
+																												order_now.push_back(c.name);
+														}
+														// 保留不在当前显示中的历史顺序项（如被过滤/隐藏的分组）
+														for (const auto &n : s_group_order)
+														{
+																					if (n != "未分组" && std::find(order_now.begin(), order_now.end(), n) == order_now.end())
+																												order_now.push_back(n);
+														}
+														const std::string src_name = src;
+														const std::string tgt_name = cmd.name;
+														auto sit = std::find(order_now.begin(), order_now.end(), src_name);
+														auto tit = std::find(order_now.begin(), order_now.end(), tgt_name);
+														if (sit != order_now.end() && tit != order_now.end())
+														{
+																					const bool downward = sit < tit; // 源本在目标之前 => 向下拖动
+																					order_now.erase(sit);
+																					auto ins = std::find(order_now.begin(), order_now.end(), tgt_name);
+																					if (ins != order_now.end())
+																												order_now.insert(downward ? ins + 1 : ins, src_name);
+																					else
+																												order_now.push_back(src_name);
+														}
+														s_group_order = order_now;
+														s_group_order_dirty = true;
+							}
+						}
+					}
+					ImGui::EndDragDropTarget();
+				}
+			}
 			// 分组头部增强（无论折叠与否都显示计数）
 			if (parent_all_open && !cmd.group_indices.empty())
 			{
@@ -6273,12 +7675,29 @@ void reshade::runtime::draw_technique_editor()
 				size_t total_count = cmd.total_all_count > 0 ? cmd.total_all_count : cmd.group_indices.size();
 				bool all_enabled = (enabled_count == total_count);
 
-				// 显示 启用数/总数 标签
+				// #5 显示 启用数/总数 标签（彩色 chip + 状态圆点）
 				ImGui::SameLine();
-				ImU32 tag_color = all_enabled ? IM_COL32(64, 180, 62, 180) : (enabled_count > 0 ? IM_COL32(229, 133, 34, 180) : IM_COL32(128, 128, 128, 100));
-				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(tag_color));
-				ImGui::Text("(%zu/%zu)", enabled_count, total_count);
-				ImGui::PopStyleColor();
+				ImU32 tag_color = all_enabled ? IM_COL32(64, 190, 72, 230) : (enabled_count > 0 ? IM_COL32(235, 150, 40, 230) : IM_COL32(150, 150, 160, 160));
+				{
+					char jt_chip[64];
+					ImFormatString(jt_chip, sizeof(jt_chip), "%zu/%zu", enabled_count, total_count);
+					const ImVec2 jt_tsz = ImGui::CalcTextSize(jt_chip);
+					const ImVec2 jt_p = ImGui::GetCursorScreenPos();
+					const float jt_fh = ImGui::GetFontSize();
+					const float jt_pad = 6.0f;
+					const ImVec2 chip_min(jt_p.x, jt_p.y + (jt_fh - jt_tsz.y) * 0.5f - 2.0f);
+					const ImVec2 chip_max(chip_min.x + jt_tsz.x + jt_pad * 2.0f + 13.0f, chip_min.y + jt_fh + 2.0f);
+					ImDrawList *dl5 = ImGui::GetWindowDrawList();
+					dl5->AddRectFilled(chip_min, chip_max, (tag_color & 0x00FFFFFF) | (static_cast<ImU32>(45) << 24), 6.0f);
+					dl5->AddCircleFilled(ImVec2(chip_min.x + jt_pad + 3.0f, (chip_min.y + chip_max.y) * 0.5f), 3.0f, tag_color);
+					// 用 Dummy 预留「圆点 + 内边距」空间，再在同一行绘制文本；
+					// 文本是本行最后一个控件，ImGui 会自动换行，避免子组挤在同一行。
+					ImGui::Dummy(ImVec2(jt_pad + 12.0f, jt_fh));
+					ImGui::SameLine(0.0f, 0.0f);
+					ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(tag_color));
+					ImGui::TextUnformatted(jt_chip);
+					ImGui::PopStyleColor();
+				}
 			}
 
 			open_stack.push_back(open);
@@ -6295,6 +7714,25 @@ void reshade::runtime::draw_technique_editor()
 			for (bool o : open_stack)
 				if (!o) { all_open = false; break; }
 			if (!all_open) continue;
+
+			// 列表虚拟化：技术行高度一致，跳过完全在可见区之外的行（仅推进光标，保留滚动高度）
+			if (s_list_virtual_scroll)
+			{
+				const float _est_h = ImGui::GetFrameHeight() + _imgui_context->Style.FramePadding.y * 2 + _imgui_context->Style.ItemSpacing.y;
+				const float _row_y = ImGui::GetCursorPosY();
+				const float _top = ImGui::GetScrollY();
+				const float _bot = _top + ImGui::GetWindowHeight();
+				const float _buf = _est_h * 4.0f;
+				if (_row_y + _est_h < _top - _buf || _row_y > _bot + _buf)
+				{
+					// 跳过绘制但保留内容高度：改用 ItemSize 提交占位（而非 SetCursorPosY），
+				// 既推进光标又扩展内容边界，避免触发 ImGui 的
+				// "SetCursorPos()/SetCursorScreenPos() used to extend parent boundaries" 断言。
+				// 减掉 ItemSpacing.y 以保持每行前进量与原先一致。
+				ImGui::ItemSize(ImVec2(0.0f, _est_h - _imgui_context->Style.ItemSpacing.y));
+					continue;
+				}
+			}
 
 			// 组标签编辑后自动滚动到该效果位置
 			if (s_scroll_to_effect != std::numeric_limits<size_t>::max())
@@ -6369,17 +7807,11 @@ void reshade::runtime::draw_technique_editor()
 					if (status)
 					{
 						enable_technique(tech);
-						// 启用后立即从待隐藏列表移除，恢复正常显示逻辑
-						s_pending_hide_techs.erase(
-							std::remove(s_pending_hide_techs.begin(), s_pending_hide_techs.end(), tech.name),
-							s_pending_hide_techs.end());
 					}
 					else
 					{
 						disable_technique(tech);
-						// 仅显示启用模式下，取消勾选后延迟隐藏（重载后才隐藏）
-						if (s_show_enabled_only)
-							s_pending_hide_techs.push_back(tech.name);
+						// 取消勾选后立即隐藏，不再依赖效果重载
 					}
 				}
 
@@ -6642,7 +8074,9 @@ void reshade::runtime::draw_technique_editor()
 										(int)btn_w,
 										(int)ImGui::GetFrameHeight(),
 										font_path.empty() ? nullptr : font_path.c_str(),
-										(int)(_font_size * _imgui_context->Style.FontScaleMain));
+										(int)(_font_size * _imgui_context->Style.FontScaleMain),
+										ime_opaque_bg_from_u32(ImGui::GetColorU32(ImGuiCol_Button)),
+										ime_text_color_from_style());
 
 									// 不关闭右键菜单：IME 窗口为独立顶层窗口，覆盖在按钮之上
 								}
@@ -6677,7 +8111,9 @@ void reshade::runtime::draw_technique_editor()
 										(int)btn_w,
 										(int)ImGui::GetFrameHeight(),
 										font_path.empty() ? nullptr : font_path.c_str(),
-										(int)(_font_size * _imgui_context->Style.FontScaleMain));
+										(int)(_font_size * _imgui_context->Style.FontScaleMain),
+										ime_opaque_bg_from_u32(ImGui::GetColorU32(ImGuiCol_Button)),
+										ime_text_color_from_style());
 
 									// 不关闭右键菜单：IME 窗口为独立顶层窗口，覆盖在按钮之上
 								}
@@ -6707,8 +8143,10 @@ void reshade::runtime::draw_technique_editor()
 
 				// 搜索关键词高亮：保存复选框位置（编译耗时 TextColored 会改变 LastItem）
 				const ImVec2 checkbox_item_min = ImGui::GetItemRectMin();
-				if (const std::string_view tooltip = get_localized_annotation(tech, "ui_tooltip", _current_language);
-					!tooltip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+		// 仅在实际悬浮时才构造本地化提示文本，避免每帧为每行都做一次注解查找/字符串拼接
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+		if (const std::string_view tooltip = get_localized_annotation(tech, "ui_tooltip", _current_language);
+			!tooltip.empty())
 				{
 					if (ImGui::BeginTooltip())
 					{
@@ -6718,22 +8156,26 @@ void reshade::runtime::draw_technique_editor()
 				}
 
 				// 显示编译耗时
-				if (const auto compile_it = s_effect_compile_times.find(
-					effect.source_file.filename().u8string());
-					compile_it != s_effect_compile_times.end())
-				{
-					const float compile_time = compile_it->second;
+		// 编译耗时表为空时直接跳过，避免每行为查找而构造一次文件名字符串
+		// 显示编译耗时（按效果索引读取缓存数组，免每帧构造文件名）
+		if (s_show_time_stats && tech.effect_index < s_effect_compile_times_by_index.size())
+		if (const float compile_time = s_effect_compile_times_by_index[tech.effect_index];
+			compile_time > 0.0f)
+			{
 					const ImVec4 &win_bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
 					const float luminance = win_bg.x * 0.299f + win_bg.y * 0.587f + win_bg.z * 0.114f;
 
+					// 编译耗时着色阈值（秒）：低于 fast 显示绿色，低于 medium 显示黄色，否则红色
+					constexpr float kCompileTimeFastThreshold = 0.1f;
+					constexpr float kCompileTimeMediumThreshold = 0.5f;
 					ImVec4 time_color;
-					if (compile_time < 0.1f)
+					if (compile_time < kCompileTimeFastThreshold)
 					{
 						time_color = (luminance <= 0.5f)
 							? ImVec4(0.4f, 0.9f, 0.4f, 1.0f)      // 深色：绿色
 							: ImVec4(0.22f, 0.55f, 0.24f, 1.0f);   // 浅色：森林绿
 					}
-					else if (compile_time < 0.5f)
+					else if (compile_time < kCompileTimeMediumThreshold)
 					{
 						time_color = (luminance <= 0.5f)
 							? ImVec4(0.9f, 0.9f, 0.2f, 1.0f)       // 深色：黄色
@@ -6753,44 +8195,54 @@ void reshade::runtime::draw_technique_editor()
 
 				ImGui::PopStyleColor();
 
-				// 搜索关键词高亮
-				if (_effect_filter[0] != '\0')
+		// 搜索关键词高亮：将每个正向关键词的全部匹配用高亮色重绘（遍历所有匹配，不再绘制背景色块）
+		if (_effect_filter[0] != '\0')
+		{
+			const std::string_view label_view(label);
+			const ImVec2 hl_base(
+				checkbox_item_min.x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x,
+				checkbox_item_min.y + ImGui::GetStyle().FramePadding.y);
+			ImDrawList *dl = ImGui::GetWindowDrawList();
+
+			// 按空白拆分出所有正向关键词，逐个高亮其全部匹配
+			std::string_view rest_h(_effect_filter);
+			while (!rest_h.empty())
+			{
+				const size_t sp_h = rest_h.find_first_of(" \t");
+				std::string_view term = rest_h.substr(0, sp_h);
+				if (!term.empty() && term.front() != '!' && term.size() <= label_view.size())
 				{
-					const std::string_view filter_view(_effect_filter);
-					const std::string_view label_view(label);
-
-					auto it = std::search(label_view.begin(), label_view.end(),
-						filter_view.begin(), filter_view.end(),
-						[](char c1, char c2) {
-											return std::tolower(static_cast<unsigned char>(c1)) ==
-												std::tolower(static_cast<unsigned char>(c2));
-						});
-
-					if (it != label_view.end())
+					size_t search_from = 0;
+					while (search_from + term.size() <= label_view.size())
 					{
-						const size_t match_pos = std::distance(label_view.begin(), it);
-						const size_t match_len = filter_view.size();
+						auto it = std::search(
+							label_view.begin() + search_from, label_view.end(),
+							term.begin(), term.end(),
+							[](char c1, char c2) {
+								return std::tolower(static_cast<unsigned char>(c1)) ==
+									std::tolower(static_cast<unsigned char>(c2));
+							});
+						if (it == label_view.end())
+							break;
 
-						const float text_offset_x = ImGui::GetStyle().FramePadding.x +
-							ImGui::GetFrameHeight() +
-							ImGui::GetStyle().ItemInnerSpacing.x;
-
+						const size_t match_pos = static_cast<size_t>(std::distance(label_view.begin(), it));
 						const float before_width = ImGui::CalcTextSize(label_view.data(), label_view.data() + match_pos).x;
-						const float match_width = ImGui::CalcTextSize(label_view.data() + match_pos, label_view.data() + match_pos + match_len).x;
 
-						const ImVec2 highlight_min(
-							checkbox_item_min.x + text_offset_x + before_width,
-							checkbox_item_min.y);
-						const ImVec2 highlight_max(
-							highlight_min.x + match_width,
-							checkbox_item_min.y + ImGui::GetTextLineHeight());
+						dl->AddText(
+							ImVec2(hl_base.x + before_width, hl_base.y),
+							IM_COL32(255, 200, 0, 255),
+							label_view.data() + match_pos,
+							label_view.data() + match_pos + term.size());
 
-						ImDrawList *dl = ImGui::GetWindowDrawList();
-						dl->AddRectFilled(highlight_min, highlight_max, IM_COL32(255, 200, 0, 55));
+						search_from = match_pos + term.size();
 					}
 				}
-
-				ImGui::EndDisabled();
+				if (sp_h == std::string_view::npos)
+					break;
+				rest_h.remove_prefix(sp_h + 1);
+			}
+		}
+		ImGui::EndDisabled();
 
     			}
 
@@ -6894,15 +8346,27 @@ void reshade::runtime::draw_technique_editor()
 			? IM_COL32(0, 0, 0, 12)
 			: IM_COL32(255, 255, 255, 12);
 
-		// 先绘制非悬停卡片（颜色相同，合并为同一个 ImDrawCmd）
-		for (const auto &bg : s_card_bg_rects)
-			if (!bg.hovered)
-				dl->AddRectFilled(bg.min, bg.max, col_normal, 4.0f);
+		// #8 悬浮高亮缓动：逐帧向目标值逼近（每个卡片独立动画）
+		static std::vector<float> s_card_anim;
+		s_card_anim.resize(s_card_bg_rects.size());
+		const float jt_speed = std::min(1.0f, ImGui::GetIO().DeltaTime * 12.0f);
 
-		// 再绘制悬停卡片（颜色相同，合并为同一个 ImDrawCmd）
-		for (const auto &bg : s_card_bg_rects)
-			if (bg.hovered)
-				dl->AddRectFilled(bg.min, bg.max, col_hovered, 4.0f);
+		for (size_t jt_i = 0; jt_i < s_card_bg_rects.size(); ++jt_i)
+		{
+			const card_bg_rect &bg = s_card_bg_rects[jt_i];
+			const float target = bg.hovered ? 1.0f : 0.0f;
+			s_card_anim[jt_i] += (target - s_card_anim[jt_i]) * jt_speed;
+			const float a = s_card_anim[jt_i];
+
+			// 背景色在 普通/悬停 之间插值
+			const ImU32 mixed = ImGui::ColorConvertFloat4ToU32(ImVec4(
+				ImLerp((col_normal & 0xFF) / 255.0f, (col_hovered & 0xFF) / 255.0f, a),
+				ImLerp((col_normal >> 8 & 0xFF) / 255.0f, (col_hovered >> 8 & 0xFF) / 255.0f, a),
+				ImLerp((col_normal >> 16 & 0xFF) / 255.0f, (col_hovered >> 16 & 0xFF) / 255.0f, a),
+				ImLerp((col_normal >> 24 & 0xFF) / 255.0f, (col_hovered >> 24 & 0xFF) / 255.0f, a)));
+			dl->AddRectFilled(bg.min, bg.max, mixed, 4.0f);
+
+		}
 
 		s_card_bg_rects.clear();
 	}
@@ -7054,8 +8518,8 @@ void reshade::runtime::draw_code_editor(editor_instance &instance)
 bool reshade::runtime::init_imgui_resources()
 {
 	// Adjust default font size based on the vertical resolution
-	if (_font_size == 13.0f && _imgui_context->Style.FontScaleMain == 1.0f)
-		_imgui_context->Style.FontScaleMain = _height >= 2160 ? 2.0f : _height >= 1440 ? 1.5f : 1.0f;
+	if (float &font_scale = _imgui_context->Style.FontScaleMain; font_scale == 0.0f)
+		font_scale = _height >= 2160 ? 2.0f : _height >= 1440 ? 1.5f : 1.0f;
 
 	const bool has_combined_sampler_and_view = _device->check_capability(api::device_caps::sampler_with_resource_view);
 
@@ -7478,22 +8942,40 @@ void reshade::runtime::destroy_imgui_resources()
 	}
 
 	s_skins_loaded_global = false;
+	// 分别判断视图与纹理，避免视图创建失败时漏释放已创建的纹理
 	if (s_logo_srv != 0)
 	{
 		_device->destroy_resource_view(s_logo_srv);
-		_device->destroy_resource(s_logo_tex);
 		s_logo_srv = {};
+	}
+	if (s_logo_tex != 0)
+	{
+		_device->destroy_resource(s_logo_tex);
 		s_logo_tex = {};
 	}
 	if (s_logo_overlay_srv != 0)
 	{
 		_device->destroy_resource_view(s_logo_overlay_srv);
-		_device->destroy_resource(s_logo_overlay_tex);
 		s_logo_overlay_srv = {};
+	}
+	if (s_logo_overlay_tex != 0)
+	{
+		_device->destroy_resource(s_logo_overlay_tex);
 		s_logo_overlay_tex = {};
+	}
+	if (s_bg_srv != 0)
+	{
+		_device->destroy_resource_view(s_bg_srv);
+		s_bg_srv = {};
+	}
+	if (s_bg_tex != 0)
+	{
+		_device->destroy_resource(s_bg_tex);
+		s_bg_tex = {};
 	}
 	s_logo_width = 0;
 	s_logo_height = 0;
+	s_logo_reveal_ready = false;
 
 }
 

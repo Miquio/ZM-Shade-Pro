@@ -1,47 +1,175 @@
-ReShade
-=======
+# ZM Shade Pro
 
-This is a generic post-processing injector for games and video software. It exposes an automated way to access both frame color and depth information and a custom shader language called ReShade FX to write effects like ambient occlusion, depth of field, color correction and more which work everywhere.
+ZM Shade Pro 是 ReShade 魔改增强版，以 ReShade 为基础定制而成。项目在完整保留 ReShade 后处理注入框架能力的前提下，围绕"效果管理效率"与"游戏内交互体验"进行了多轮功能迭代与 UI 重构，并补齐了原生缺失的输入与检索路径。
 
-ReShade can optionally load **add-ons**, DLLs that make use of the ReShade API to extend functionality of both ReShade and/or the application ReShade is being applied to. To get started on how to write your own add-on, check out the [API reference](REFERENCE.md).
+ReShade 本身是通用的游戏与视频软件后处理注入器：它提供对帧色彩与深度信息的自动化访问，定义 ReShade FX 着色器语言以编写环境光遮蔽、景深、色彩校正等效果，并支持通过 add-ons（addon插件）调用 ReShade API 扩展功能。所有魔改均作用于 ReShade 开源源码之上，因此对 ReShade FX 效果生态与 add-ons 插件保持完整兼容。
 
-The ReShade FX shader compiler contained in this repository is standalone, so can be integrated into other projects as well. Simply add all `source/effect_*.*` files to your project and use it similar to the [fxc example](tools/fxc.cpp).
+## 与原版 ReShade 的对比
 
-## Building
+对比分四个维度展开：效果管理、界面与交互、启动与加载、内核与兼容性。
 
-You'll need Visual Studio 2017 or higher to build ReShade. And Python in the PATH environment variable for the `glad` dependency to build.
+### 效果管理
 
-1. Clone this repository including all Git submodules\
-```git clone --recurse-submodules https://github.com/crosire/reshade```
-2. Open the Visual Studio solution
-3. Select either the `32-bit` or `64-bit` target platform and build the solution.\
-   This will build ReShade and all dependencies. To build the setup tool, first build the `Release` configuration for both `32-bit` and `64-bit` targets and only afterwards build the `Release Setup` configuration (does not matter which target is selected then).
+| 功能 | 原版 ReShade | ZM Shade Pro |
+| --- | --- | --- |
+| 效果启用/禁用 | 基础勾选 | 基础勾选，另提供"仅显示启用"筛选视图 |
+| 效果分组 | 不支持 | 支持分组，提供展开所有/折叠所有/展开启用分组三类快捷操作，显示"启用数/总数"标签 |
+| 隐藏效果 | 不支持 | 支持隐藏与显示隐藏，名称后显示 [隐藏] 标记 |
+| 列表呈现 | 纯文本列表 | 卡片化呈现，信息层次更清晰 |
+| 检索与输入 | 仅 ASCII 匹配 | 点击搜索框直接输入中文，支持完整中文检索 |
+| 组标签编辑 | 不支持 | 右键菜单直接编辑组标签；编辑单 fx 文件多效果保存后自动定位并滚动到对应位置 |
+| 效果右键菜单 | 基础操作 | 包含隐藏、组标签编辑等增强项 |
 
-A quick overview of what some of the source code files contain:
+### 界面与交互
 
-|File                                                                  |Description                                                            |
-|----------------------------------------------------------------------|-----------------------------------------------------------------------|
-|[dll_log.cpp](source/dll_log.cpp)                                     |Simple file logger implementation                                      |
-|[dll_main.cpp](source/dll_main.cpp)                                   |Main entry point (and optional test application)                       |
-|[dll_resources.cpp](source/dll_resources.cpp)                         |Access to DLL resource data (e.g. built-in shaders)                    |
-|[effect_lexer.cpp](source/effect_lexer.cpp)                           |Lexical analyzer for C-like languages                                  |
-|[effect_parser_stmt.cpp](source/effect_parser_stmt.cpp)               |Parser for the ReShade FX shader language                              |
-|[effect_preprocessor.cpp](source/effect_preprocessor.cpp)             |C-like preprocessor implementation                                     |
-|[hook.cpp](source/hook.cpp)                                           |Wrapper around MinHook which tracks associated function pointers       |
-|[hook_manager.cpp](source/hook_manager.cpp)                           |Automatic hook installation based on DLL exports                       |
-|[input.cpp](source/input.cpp)                                         |Keyboard and mouse input management                                    |
-|[runtime.cpp](source/runtime.cpp)                                     |Core ReShade runtime including effect and preset management            |
-|[runtime_gui.cpp](source/runtime_gui.cpp)                             |Overlay rendering and everything user interface related                |
+| 功能 | 原版 ReShade | ZM Shade Pro |
+| --- | --- | --- |
+| 界面光标 | 内置默认光标 | 采用用户系统光标样式，支持光标皮肤 |
+| 性能统计 | 不支持 | 插件总数与启用数量统计、全部效果加载耗时显示 |
+| 操作按钮 | 基础布局 | 仅显示启用、分组操作、隐藏效果等按钮联动 |
+| 加载耗时刷新 | 界面关闭后不再更新 | 修复关闭 ReShade 界面后加载耗时无法更新的问题 |
 
-## Contributing
+### 启动与加载
 
-Any contributions to the project are welcomed, it's recommended to use GitHub [pull requests](https://help.github.com/articles/using-pull-requests/).
+| 功能 | 原版 ReShade | ZM Shade Pro |
+| --- | --- | --- |
+| 启动动画 | ReShade logo | 绘制 ZM Shade Pro logo 动画 |
+| 效果重复编译 | 插件配置加载后可能触发 | 已修复 |
 
-## Feedback and Support
+### 内核与兼容性
 
-See the [ReShade Forum](https://reshade.me/forum) and [Discord](https://discord.gg/PrwndfH) server for feedback and support.
+| 功能 | 原版 ReShade | ZM Shade Pro |
+| --- | --- | --- |
+| 内核版本 | 上游主线 | 上游主线 |
+| ReShade FX 编译器 | 独立可集成组件 | 独立可集成组件 |
+| Add-on API | 完整支持 | 完整支持 |
+| 构建方式 | VS 2017+ / Python（glad 依赖） | 相同 |
 
-## License
+## 功能特性
 
-ReShade is licensed under the terms of the [BSD 3-clause license](LICENSE.md).\
-Some source code files are dual-licensed and are also available under the terms of the MIT license, when stated as such at the top of those files.
+**内核与兼容性**
+
+基于 ReShade 内核，与原生 ReShade FX 效果及 add-ons 插件生态完全兼容。修复了插件配置加载后导致效果重复编译的问题。
+
+**效果管理**
+
+支持效果分组，提供"展开所有分组 / 折叠所有分组 / 展开启用分组"三种视图操作，分组名称实时显示"启用数/总数"标签，分组与按钮状态跨会话记忆，启动游戏时自动恢复。支持隐藏效果（列表内显示 [隐藏] 标记），"仅显示启用"视图与显示隐藏状态相互联动。效果以卡片形式呈现，配合分组标签与状态标记，在大量插件场景下显著提升可读性。通过右键菜单可直接编辑组标签，对单 fx 文件内多效果的场景，编辑保存后自动定位并滚动至对应位置。
+
+**检索与输入**
+
+引入原生输入框，解决一些游戏无法呼出输入法的问题。
+
+**性能观察**
+
+统计并展示插件总数与启用数量，展示效果的总加载耗时，便于了解每次加载花费的大概时间。
+
+**交互与视觉**
+
+界面光标采用用户系统光标样式（支持皮肤）。启动时展示加载进度与 Logo 动画。隐藏效果、仅显示启用、"取消显示启用"按钮、分组单按钮循环切换等交互共同构成一套精简的界面状态机。
+
+## 更新日志
+
+### [1.1.0]  2026-10-31
+------------------------------
+- [新增] 新增界面自定义背景图（自定义图片、不透明度、背景图自适应、平铺缩放水平垂直偏移调节）
+- [新增] 新增更多主题样式
+- [新增] 新增过滤框多关键词过滤(空格分隔为 AND，前缀 ! 表示排除)
+- [新增] 新增效果编译进度细分(已完成/总数/百分比/已用/预计剩余)
+- [新增] 新增修改效果文件时自动备份(.fx.bak)
+- [新增] 分组支持拖动排序
+- [新增] 分组的数量显示新ui
+- [修复] 修复加载 Logo 绘制锯齿和绘制空白区域导致进度不准确
+- [修复] 修复搜索关键词高亮错位(改为高亮文字变色)
+- [修复] 修复过滤搜索结果错误显示无关隐藏着色器
+- [修复] 修复搜索框对多语言标签的支持
+- [优化] 加载详情居中显示在加载进度百分比下方
+- [优化] 优化效果列表卡片的性能
+- [优化] 优化编译耗时的数组缓存
+- [优化] 优化分组折叠状态记忆
+- [优化] 优化搜索框跟随主题配色
+- [优化] 优化过滤框空串过滤与匹配逻辑
+- [优化] 优化悬浮提示性能和卡片背景批量绘制资源占用
+- [恢复] 恢复"显示效果耗时"开关
+- [移除] 取消 A-Z 字母排序（与分组拖动排序冲突）
+- [移除] 移除分组头悬停状态
+
+### [1.0.2]  2026-08-28
+------------------------------
+- [新增] 搜索关键词高亮(有高亮位置错位bug)
+- [新增] 着色器列表可选显示/隐藏文件名
+- [新增] 恢复效果编译耗时显示
+- [修复] 修复隐藏着色器后无法取消
+- [修复] 修复加载进度显示超过 100%
+- [修复] 修复效果无法拖动调整顺序
+- [修复] 修复悬浮提示不显示
+- [修复] 修复子组效果数量被重复计入父组总数
+- [修复] 修复之前版本编译耗时显示不正确
+- [优化] 优化一些界面的字体颜色
+- [优化] 优化卡片背景批量绘制资源占用
+- [优化] 修复字符串悬垂指针，减少循环内不必要的内存分配
+- [优化] 提高顶栏统计信息文字亮度
+- [优化] 合并重复的注释区定位代码
+
+### [1.0.1]  2026-08-24
+
+- [新增]新增加载 Logo 底图。
+- [修复]修复关闭 ReShade 界面后加载耗时无法更新的问题。
+- [修复]修复组标签在编辑单 fx 文件多效果保存后的定位滚动问题。
+- [移除]移除效果性能热力图、单效果耗时显示、一键禁用分组。
+- [优化]优化"仅显示启用"模式下分组"启用数/总数"的显示；清理部分冗余代码逻辑。
+
+### [1.0.0]  2026-08-20
+
+- [升级]升级 ReShade 内核至 6.8.0，项目更名并重新编号。
+- [修复]修复插件配置加载后导致效果重复编译的问题。
+- [新增]新增右键组标签编辑、加载进度与 Logo 动画、效果列表卡片化、分组"启用数/总数"标签、全部效果加载耗时显示、隐藏效果 [隐藏] 标记、效果性能热力图、"显示效果耗时"设置开关。
+- [修复]修复效果列表右键菜单无法弹出、组标签编辑在部分状态下无法保存、启动游戏时分组记忆状态不生效、隐藏效果后其他效果被勾选且无法取消、搜索框打开时光标重叠、游戏边框光标不显示、光标皮肤状态不改变、设备重置后光标纹理失效等问题。
+- [优化]优化界面显示；"仅显示启用"模式下取消勾选效果不触发即时隐藏（重载后生效）；隐藏效果时不重载以减少卡顿；"显示所有"按钮改为"取消显示启用"并受显示隐藏状态影响。
+
+### [1.0.0] 之前（早期迭代）
+
+- **效果管理**：引入插件分组与分组记忆功能，分组显示"启用数/总数"标签；加入隐藏效果与仅显示启用功能，隐藏时显示 \[隐藏] 标记；引入效果列表卡片化。
+- **界面与交互**：界面光标改为用户系统光标样式（支持皮肤）；分组操作按钮合并为单按钮循环切换；"显示所有"按钮改为"取消显示启用"并联动显示隐藏状态。
+- **启动与加载**：新增全部效果加载耗时显示；新增插件总数与启用数量统计。
+- **检索与输入**：更换imgui输入框为原生输入框，解决一些游戏无法呼出输入法的问题。
+
+## 构建
+
+构建需要 Visual Studio 2017 或更高版本，并将 Python 加入 PATH 环境变量（用于编译 glad 依赖）。流程与上游 ReShade 一致：
+
+1. 克隆本仓库（含全部 Git 子模块）：`git clone --recurse-submodules <仓库地址>`
+2. 使用 Visual Studio 打开解决方案文件。
+3. 选择 `32-bit` 或 `64-bit` 目标平台并生成解决方案。
+4. 构建安装程序：先分别为 32 位与 64 位目标生成 `Release` 配置，再生成 `Release Setup` 配置。
+
+魔改补丁全部内置于源码，`source/` 目录结构与上游保持一致：
+
+| 文件 | 说明 |
+| --- | --- |
+| source/dll_log.cpp | 简易文件日志实现 |
+| source/dll_main.cpp | 主入口点（含可选测试程序） |
+| source/dll_resources.cpp | DLL 资源数据访问（如内置效果） |
+| source/effect_lexer.cpp | C 系语言的词法分析器 |
+| source/effect_parser_stmt.cpp | ReShade FX 着色器语言解析器 |
+| source/effect_preprocessor.cpp | C 系预处理器实现 |
+| source/hook.cpp | MinHook 封装，跟踪关联函数指针 |
+| source/hook_manager.cpp | 基于 DLL 导出自动安装 Hook |
+| source/input.cpp | 键盘与鼠标输入管理 |
+| source/runtime.cpp | 核心运行时，包含效果与预设管理 |
+| source/runtime_gui.cpp | 覆盖层渲染与全部用户界面相关逻辑 |
+
+相对于上游，ZM Shade Pro 的修改集中在UI 布局与交互逻辑、效果与分组管理状态机、加载耗时统计、Logo与加载动画等内置资源）。
+
+## 反馈与支持
+
+- 作者：Qichee
+- QQ 交流群：1060106444
+- 上游资源：[ReShade Forum](https://reshade.me/forum) | [ReShade Discord](https://discord.gg/PrwndfH)
+
+## 贡献
+
+欢迎通过 GitHub [pull requests](https://help.github.com/articles/using-pull-requests/) 提交贡献。建议参考 [REFERENCE.md](REFERENCE.md) 了解 Add-on API 规范，并确保修改不破坏与 ReShade FX 着色器生态的兼容性。
+
+## 许可证
+
+ZM Shade Pro 基于 [ReShade](https://github.com/crosire/reshade) 制作，遵循 [BSD 3-clause 许可证](LICENSE.md)。部分源码文件为双许可证，当文件顶部声明 MIT 许可证时同时适用 MIT 条款。

@@ -17,7 +17,7 @@ Param(
 $apiVersion = 6, 8, 0
 
 $exists = Test-Path $path
-$version = 1, 0, 0, 0
+$version = 1, 1, 0, 0
 
 # Get version from existing file
 if ($exists -and $(Get-Content $path | Out-String) -match "VERSION_FULL (\d+).(\d+).(\d+).(\d+)") {
@@ -67,4 +67,4 @@ elseif ($exists -and -not $needsRewrite) {
 #define RESHADE_API_VERSION_MAJOR $($apiVersion[0])
 #define RESHADE_API_VERSION_MINOR $($apiVersion[1])
 #define RESHADE_API_VERSION_REVISION $($apiVersion[2])
-"@ | Out-File -FilePath $path -Encoding ASCII
+"@ | Out-File -FilePath $path -Encoding UTF8

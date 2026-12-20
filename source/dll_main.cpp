@@ -50,29 +50,249 @@ bool is_windows7()
 }
 
 /// <summary>
-/// Returns the path that should be used as base for relative paths.
+/// Configuration location mode read while resolving the base path (-1 when the guide file is absent).
+/// Read once while resolving the base path, so that 'DllMain' can inspect it without another file read under the loader lock
+/// and the effect runtime can seed a configuration file for a freshly selected directory.
+/// Mode 0 follows the game directory (official default), 1 follows the DLL directory and 2 uses the explicit 'BasePath' entry.
 /// </summary>
-std::filesystem::path get_base_path(bool default_to_target_executable_path = false)
+int g_configured_base_path_mode = -1;
+
+
+// Guide file state observed by the last 'get_base_path' call, consumed by 'DllMain' without another file read
+config_guide_state g_config_guide_state = config_guide_state::absent;
+
+/// <summary>
+/// Path to the configuration guide file ('ReShadePath.ini').
+/// Always located next to the target executable, independent of 'ConfigMode', so it stays findable no matter which configuration
+/// location the user selects. Both the lookup in 'get_base_path' and the write in the overlay settings go through this function,
+/// so the location that is read can never diverge from the location that is written.
+/// </summary>
+std::filesystem::path get_config_guide_path()
+{
+	return g_target_executable_path.parent_path() / L"ReShadePath.ini";
+}
+
+/// <summary>
+/// Minimal read-only parser used as a fallback when 'ini_file' cannot read the guide file.
+/// Handles UTF-8 with BOM, UTF-16LE/BE with BOM and BOM-less UTF-16LE, which all look perfectly normal in a text editor
+/// but make every byte-wise ini parser miss the section and key names.
+/// Only ever reads, never writes, because this runs inside 'DllMain' (no file writes allowed under the loader lock).
+/// </summary>
+static bool read_guide_values(const std::filesystem::path &path, int &mode, std::string &base_path)
+{
+	const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return false;
+
+	std::string raw;
+	LARGE_INTEGER file_size = {};
+	if (GetFileSizeEx(file, &file_size) && file_size.QuadPart > 0 && file_size.QuadPart <= 1024 * 1024)
+	{
+		raw.resize(static_cast<size_t>(file_size.QuadPart));
+		DWORD read = 0;
+		if (!ReadFile(file, raw.data(), static_cast<DWORD>(raw.size()), &read, nullptr))
+			raw.clear();
+		else
+			raw.resize(read);
+	}
+	CloseHandle(file);
+
+	if (raw.empty())
+		return false;
+
+	const auto utf16_to_utf8 = [](const char *data, size_t bytes) -> std::string {
+		const std::wstring wide(reinterpret_cast<const wchar_t *>(data), bytes / sizeof(wchar_t));
+		if (wide.empty())
+			return {};
+		const int length = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+		if (length <= 0)
+			return {};
+		std::string utf8(static_cast<size_t>(length), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), utf8.data(), length, nullptr, nullptr);
+		return utf8;
+	};
+
+	const auto byte_at = [&raw](size_t index) { return static_cast<unsigned char>(raw[index]); };
+
+	// Normalize to UTF-8 text first, so that the line parsing below is encoding independent
+	std::string text;
+	if (raw.size() >= 2 && byte_at(0) == 0xFF && byte_at(1) == 0xFE)
+	{
+		text = utf16_to_utf8(raw.data() + 2, raw.size() - 2);
+	}
+	else if (raw.size() >= 2 && byte_at(0) == 0xFE && byte_at(1) == 0xFF)
+	{
+		std::string swapped(raw, 2, std::string::npos);
+		for (size_t i = 0; i + 1 < swapped.size(); i += 2)
+			std::swap(swapped[i], swapped[i + 1]);
+		text = utf16_to_utf8(swapped.data(), swapped.size());
+	}
+	else if (raw.size() >= 3 && byte_at(0) == 0xEF && byte_at(1) == 0xBB && byte_at(2) == 0xBF)
+	{
+		text.assign(raw, 3, std::string::npos);
+	}
+	else if (raw.size() >= 4 && byte_at(1) == 0x00 && byte_at(3) == 0x00)
+	{
+		text = utf16_to_utf8(raw.data(), raw.size()); // BOM-less UTF-16LE
+	}
+	else
+	{
+		text = raw;
+	}
+
+	const auto parse_int = [](std::string_view value) {
+		int result = 0;
+		bool negative = false;
+		size_t index = 0;
+		if (index < value.size() && (value[index] == '+' || value[index] == '-'))
+			negative = value[index++] == '-';
+		for (; index < value.size() && value[index] >= '0' && value[index] <= '9'; ++index)
+			result = result * 10 + (value[index] - '0');
+		return negative ? -result : result;
+	};
+
+	std::string section;
+	bool found_mode = false;
+	size_t offset = 0;
+	while (offset < text.size())
+	{
+		size_t line_end = text.find('\n', offset);
+		if (line_end == std::string::npos)
+			line_end = text.size();
+
+		std::string line = text.substr(offset, line_end - offset);
+		offset = line_end + 1;
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+
+		const std::string_view trimmed = trim(std::string_view(line));
+		if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#' || trimmed[0] == '/')
+			continue;
+
+		if (trimmed[0] == '[')
+		{
+			section = std::string(trim(trimmed.substr(0, trimmed.find(']'))));
+			continue;
+		}
+
+		const size_t assign_index = trimmed.find('=');
+		if (assign_index == std::string_view::npos)
+			continue;
+
+		const std::string_view key = trim(trimmed.substr(0, assign_index));
+		const std::string_view value = trim(trimmed.substr(assign_index + 1));
+
+		if (section != "General")
+			continue;
+
+		if (key == "ConfigMode")
+		{
+			mode = parse_int(value);
+			found_mode = true;
+		}
+		else if (key == "BasePath")
+		{
+			base_path = std::string(value);
+		}
+	}
+
+	return found_mode;
+}
+
+/// <summary>
+/// Returns the path that should be used as base for relative paths, together with the mode and guide file state
+/// that produced it.
+/// </summary>
+base_path_resolution get_base_path(bool default_to_target_executable_path = false)
 {
 	const std::filesystem::path reshade_dll_parent_path = g_reshade_dll_path.parent_path();
 	const std::filesystem::path target_executable_parent_path = g_target_executable_path.parent_path();
 
 	std::error_code ec;
-	std::filesystem::path path_override;
+	base_path_resolution resolution;
+
+	// The guide file next to the target executable carries the configuration location the user explicitly selected in the overlay
+	// settings and has highest priority. It is constructed directly here (same level as the 'INSTALL.BasePath' lookup below) instead
+	// of going through the global config, which itself depends on the base path.
+	// A guide file left next to the DLL by an older build is only read as a fallback, so existing setups keep working; it is never deleted.
+	for (const std::filesystem::path &guide_path : { get_config_guide_path(), reshade_dll_parent_path / L"ReShadePath.ini" })
+	{
+		if (!std::filesystem::exists(guide_path, ec))
+			continue;
+
+		int config_mode = 0;
+		std::string guide_base_path;
+		bool mode_read = false;
+
+		{
+			const reshade::ini_file guide(guide_path);
+			mode_read = guide.get("General", "ConfigMode", config_mode);
+			if (mode_read)
+				guide.get("General", "BasePath", guide_base_path);
+		}
+
+		// Second chance for files a text editor saved as UTF-16 or with a BOM: same read, encoding normalized in memory
+		if (!mode_read)
+			mode_read = read_guide_values(guide_path, config_mode, guide_base_path);
+
+		if (!mode_read)
+		{
+			// File is there, but unusable. Kept distinct from 'absent' so that loading is not refused over it.
+			resolution.guide = config_guide_state::unreadable;
+			break;
+		}
+
+		resolution.guide = config_guide_state::valid;
+		resolution.mode = config_mode;
+
+		// Portable mode: configuration files live next to the DLL instead of in the game directory
+		if (config_mode == 1)
+		{
+			resolution.base = reshade_dll_parent_path;
+			return resolution;
+		}
+
+		// Custom mode: resolve the configured directory relative to the DLL directory, like all other relative paths in ReShade
+		// An invalid or missing directory falls through to the default logic below, so loading is never aborted.
+		// The mode value is deliberately kept in the result, so the log can tell "nothing configured" apart from "configuration invalid".
+		if (config_mode == 2)
+		{
+			if (!guide_base_path.empty())
+			{
+				std::error_code path_ec;
+				std::filesystem::path custom_path = std::filesystem::u8path(guide_base_path);
+				if (resolve_path(custom_path, path_ec, reshade_dll_parent_path) && std::filesystem::is_directory(custom_path, path_ec))
+				{
+					resolution.base = custom_path;
+					return resolution;
+				}
+			}
+			break;
+		}
+
+		break; // Mode 0: continue with the official logic below
+	}
 
 	// Cannot use global config here yet, since it uses base path for look up, so look at config file next to target executable instead
+	std::filesystem::path path_override;
 	if (reshade::ini_file(target_executable_parent_path / L"ReShade.ini").get("INSTALL", "BasePath", path_override) &&
 		resolve_path(path_override, ec, reshade_dll_parent_path) && std::filesystem::is_directory(path_override, ec))
-		return path_override;
+	{
+		resolution.base = path_override;
+		return resolution;
+	}
 
 	WCHAR buf[4096];
 	path_override.assign(buf, buf + GetEnvironmentVariableW(L"RESHADE_BASE_PATH_OVERRIDE", buf, ARRAYSIZE(buf)));
 	if (resolve_path(path_override, ec, reshade_dll_parent_path) && std::filesystem::is_directory(path_override, ec))
-		return path_override;
+	{
+		resolution.base = path_override;
+		return resolution;
+	}
 
-	return default_to_target_executable_path ? target_executable_parent_path : reshade_dll_parent_path;
+	resolution.base = default_to_target_executable_path ? target_executable_parent_path : reshade_dll_parent_path;
+	return resolution;
 }
-
 /// <summary>
 /// Returns the path to the Windows System32 directory.
 /// </summary>
@@ -122,13 +342,28 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 			// UWP apps do not have write access to the application directory, so never default the base path to it for them
 			const bool default_base_to_target_executable_path = !is_d3d && !is_dxgi && !is_opengl && !is_dinput && !is_asi && !is_uwp_app();
 
-			g_reshade_base_path = get_base_path(default_base_to_target_executable_path);
+			// Path, mode and guide file state are returned as one value, so they cannot drift apart:
+			// a multi-exit function assigning each of them separately is what produced "base path already switched,
+			// but the recorded mode still reads zero" and, through the loading check below, a silently missing ReShade.
+			const base_path_resolution resolution = get_base_path(default_base_to_target_executable_path);
+			g_reshade_base_path = resolution.base;
+			// Keep the established '-1 means no guide file' semantics for the remaining consumers
+			g_configured_base_path_mode = resolution.guide == config_guide_state::absent ? -1 : resolution.mode;
+			g_config_guide_state = resolution.guide;
 
 			const reshade::ini_file &config = reshade::global_config();
 
+			// A present guide file means the user explicitly stated that ReShade is meant to run for this application.
+			// The official rule below ("only load when a configuration file exists") is premised on nobody having configured
+			// the application yet, which a guide file contradicts. Gating on "mode greater than zero" instead silently
+			// reclassified a present but unparsable guide file as "not configured", and the 'INSTALL.BasePath' lookup could
+			// then redirect the base path to a directory without a 'ReShade.ini', making 'LoadLibrary' fail with no log at all
+			// in release builds. Worst case now is a fallback to the default location, never a missing product.
+			const bool guide_file_present = g_config_guide_state != config_guide_state::absent;
+
 			// When ReShade is not loaded by proxy, only actually load when a configuration file exists for the target executable
 			// This e.g. prevents loading the implicit Vulkan layer when not explicitly enabled for an application
-			if (default_base_to_target_executable_path && !GetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", nullptr, 0))
+			if (default_base_to_target_executable_path && !guide_file_present && !GetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", nullptr, 0))
 			{
 #ifndef NDEBUG
 				// Avoid loading in the ReShade test application
@@ -177,6 +412,21 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 						reshade::log::message(reshade::log::level::error, "Opening the ReShade log file failed with error code %d.", ec.value());
 #endif
 				}
+			}
+
+			// 诊断：确认配置根路径与引导文件的实际解析结果
+			{
+				std::error_code diag_ec;
+				reshade::log::message(reshade::log::level::info,
+"Configuration base path is '%s' (guide file: %s, mode: %d [%s], configuration file exists: %s).",
+					g_reshade_base_path.u8string().c_str(),
+					g_config_guide_state == config_guide_state::valid ? "valid" :
+					g_config_guide_state == config_guide_state::unreadable ? "unreadable, fell back to default" : "absent",
+					g_configured_base_path_mode,
+					g_configured_base_path_mode < 0 ? "no explicit configuration" :
+					g_configured_base_path_mode == 0 ? "follow game directory" :
+					g_configured_base_path_mode == 1 ? "follow DLL directory" : "custom path",
+					std::filesystem::exists(config.path(), diag_ec) ? "yes" : "no");
 			}
 
 			reshade::log::message(reshade::log::level::info,

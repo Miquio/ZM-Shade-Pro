@@ -13,6 +13,40 @@
 extern std::filesystem::path g_reshade_dll_path;
 extern std::filesystem::path g_reshade_base_path;
 extern std::filesystem::path g_target_executable_path;
+extern int g_configured_base_path_mode; // -1 when no guide file, see 'get_base_path'
+
+/// <summary>
+/// State of the configuration guide file as observed while resolving the base path.
+/// Kept separate from the mode so that 'DllMain' can tell "nobody configured this application" apart from
+/// "the guide file exists but could not be parsed". Collapsing both into one state turns any parsing problem
+/// into a silent "ReShade does not load at all" failure.
+/// </summary>
+enum class config_guide_state
+{
+	absent,     // No guide file for this application
+	unreadable, // Guide file exists, but 'ConfigMode' could not be read from it
+	valid       // Guide file exists and 'ConfigMode' was read successfully
+};
+
+extern config_guide_state g_config_guide_state;
+
+/// <summary>
+/// Result of a single base path resolution. Path, mode and guide file state are returned together so that
+/// they can never drift apart (a multi-exit function assigning them one by one is exactly the class of bug
+/// that produced "base path already switched, but mode still reads zero").
+/// </summary>
+struct base_path_resolution
+{
+	std::filesystem::path base;
+	int mode = 0;
+	config_guide_state guide = config_guide_state::absent;
+};
+
+/// <summary>
+/// Path to the configuration guide file ('ReShadePath.ini'), which always lives next to the target executable.
+/// Declared here so that the overlay settings write to exactly the same file that 'get_base_path' reads.
+/// </summary>
+std::filesystem::path get_config_guide_path();
 
 inline std::string_view trim(std::string_view str, const char chars[] = " \t")
 {

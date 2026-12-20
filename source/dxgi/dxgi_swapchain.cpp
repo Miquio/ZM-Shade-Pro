@@ -1,4 +1,4 @@
-/*
+ï»¿/*
  * Copyright (C) 2014 Patrick Mours
  * SPDX-License-Identifier: BSD-3-Clause OR MIT
  */
@@ -48,7 +48,6 @@ DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISw
 	DXGISwapChain *const swapchain_proxy = this;
 	_orig->SetPrivateData(__uuidof(DXGISwapChain), sizeof(swapchain_proxy), &swapchain_proxy);
 
-	reshade::create_effect_runtime(_impl, device);
 	on_init(false);
 }
 DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISwapChain1 *original) :
@@ -72,7 +71,6 @@ DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISw
 	DXGISwapChain *const swapchain_proxy = this;
 	_orig->SetPrivateData(__uuidof(DXGISwapChain), sizeof(swapchain_proxy), &swapchain_proxy);
 
-	reshade::create_effect_runtime(_impl, device->_immediate_context);
 	on_init(false);
 }
 DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISwapChain1 *original) :
@@ -101,13 +99,11 @@ DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D12CommandQueue *command_q
 	DXGISwapChain *const swapchain_proxy = this;
 	_orig->SetPrivateData(__uuidof(DXGISwapChain), sizeof(swapchain_proxy), &swapchain_proxy);
 
-	reshade::create_effect_runtime(_impl, command_queue);
 	on_init(false);
 }
 DXGISwapChain::~DXGISwapChain()
 {
 	on_reset(false);
-	reshade::destroy_effect_runtime(_impl);
 
 	// Remove pointer to this proxy object from the private data of the swap chain (in case the swap chain unexpectedly survives)
 	_orig->SetPrivateData(__uuidof(DXGISwapChain), 0, nullptr);
@@ -433,10 +429,10 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 	}
 #endif
 
-	// === Í³Ò» GPU ×ÊÔ´ÇåÀíÓëÍ¬²½ÆÁÕÏ ===
-	// ÔÚ on_reset (ClearState+Flush + destroy_swapchain) ÒÑÖ´ĞĞµÄ»ù´¡ÉÏ£¬
-	// ¸ù¾İ²»Í¬µÄ D3D °æ±¾Ö´ĞĞ¶ÔÓ¦µÄÉî¶ÈÇåÀí£¬È·±£ addon ÊÍ·ÅµÄ back buffer ÒıÓÃ
-	// ±» D3D ÔËĞĞÊ±ÍêÈ«´¦Àí£¬±ÜÃâ ResizeBuffers ·µ»Ø DXGI_ERROR_INVALID_CALL¡£
+	// === ç»Ÿä¸€ GPU èµ„æºæ¸…ç†ä¸åŒæ­¥å±éšœ ===
+	// åœ¨ on_reset (ClearState+Flush + destroy_swapchain) å·²æ‰§è¡Œçš„åŸºç¡€ä¸Šï¼Œ
+	// æ ¹æ®ä¸åŒçš„ D3D ç‰ˆæœ¬æ‰§è¡Œå¯¹åº”çš„æ·±åº¦æ¸…ç†ï¼Œç¡®ä¿ addon é‡Šæ”¾çš„ back buffer å¼•ç”¨
+	// è¢« D3D è¿è¡Œæ—¶å®Œå…¨å¤„ç†ï¼Œé¿å… ResizeBuffers è¿”å› DXGI_ERROR_INVALID_CALLã€‚
 	switch (_direct3d_version)
 	{
 	case reshade::api::device_api::d3d10:
@@ -444,11 +440,11 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 		ID3D10Device *const device = static_cast<D3D10Device *>(
 			static_cast<ID3D10Device *>(_direct3d_device))->_orig;
 
-		// Çå³ıËùÓĞ×´Ì¬°ó¶¨²¢Ë¢ĞÂÃüÁî»º³åÇø
+		// æ¸…é™¤æ‰€æœ‰çŠ¶æ€ç»‘å®šå¹¶åˆ·æ–°å‘½ä»¤ç¼“å†²åŒº
 		device->ClearState();
 		device->Flush();
 
-		// ¶à´Î EVENT query Ñ­»·£º´¥·¢ D3D10 ÔËĞĞÊ±´¦ÀíÑÓ³ÙÏú»Ù¶ÓÁĞ
+		// å¤šæ¬¡ EVENT query å¾ªç¯ï¼šè§¦å‘ D3D10 è¿è¡Œæ—¶å¤„ç†å»¶è¿Ÿé”€æ¯é˜Ÿåˆ—
 		D3D10_QUERY_DESC query_desc = {};
 		query_desc.Query = D3D10_QUERY_EVENT;
 		for (int i = 0; i < 4; ++i)
@@ -474,7 +470,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 		D3D11_QUERY_DESC query_desc = {};
 		query_desc.Query = D3D11_QUERY_EVENT;
 
-		// Ç° 4 ´Î fence Ñ­»·£º´¦Àí addon ÊÍ·ÅµÄÊÓÍ¼ÒıÓÃ
+		// å‰ 4 æ¬¡ fence å¾ªç¯ï¼šå¤„ç† addon é‡Šæ”¾çš„è§†å›¾å¼•ç”¨
 		for (int i = 0; i < 4; ++i)
 		{
 			com_ptr<ID3D11Query> fence;
@@ -487,8 +483,8 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 			}
 		}
 
-		// ºó 4 ´Î fence Ñ­»·£º´¦Àí DXGI ÔËĞĞÊ±È«¾ÖÑÓ³ÙÏú»Ù¶ÓÁĞ
-		// °üÀ¨ WARP Éè±¸Ğ¹Â©ÀÛ»ıµÄ²ĞÁôÒıÓÃ
+		// å 4 æ¬¡ fence å¾ªç¯ï¼šå¤„ç† DXGI è¿è¡Œæ—¶å…¨å±€å»¶è¿Ÿé”€æ¯é˜Ÿåˆ—
+		// åŒ…æ‹¬ WARP è®¾å¤‡æ³„æ¼ç´¯ç§¯çš„æ®‹ç•™å¼•ç”¨
 		for (int i = 0; i < 4; ++i)
 		{
 			com_ptr<ID3D11Query> fence;
@@ -505,17 +501,17 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 	}
 	case reshade::api::device_api::d3d12:
 	{
-		// D3D12 Ã»ÓĞ immediate context£¬Ê¹ÓÃ command queue flush È·±£
-		// GPU Íê³ÉËùÓĞ¶Ô¾É back buffer µÄ·ÃÎÊ
+		// D3D12 æ²¡æœ‰ immediate contextï¼Œä½¿ç”¨ command queue flush ç¡®ä¿
+		// GPU å®Œæˆæ‰€æœ‰å¯¹æ—§ back buffer çš„è®¿é—®
 		auto *command_queue = static_cast<D3D12CommandQueue *>(_direct3d_command_queue);
 		command_queue->flush_immediate_command_list();
 
-		// ´´½¨ÁÙÊ± fence ²¢µÈ´ı£¬È·±£ GPU ¶ËÍêÈ«Íê³É
+		// åˆ›å»ºä¸´æ—¶ fence å¹¶ç­‰å¾…ï¼Œç¡®ä¿ GPU ç«¯å®Œå…¨å®Œæˆ
 		com_ptr<ID3D12Fence> fence;
 		if (SUCCEEDED(static_cast<ID3D12Device *>(_direct3d_device)->CreateFence(
 			0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
 		{
-			// »ñÈ¡Ô­Ê¼ command queue ÒÔ·¢ËÍ signal
+			// è·å–åŸå§‹ command queue ä»¥å‘é€ signal
 			com_ptr<ID3D12CommandQueue> orig_queue;
 			if (SUCCEEDED(command_queue->_orig->QueryInterface(IID_PPV_ARGS(&orig_queue))))
 			{
@@ -523,7 +519,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 
 				if (fence->GetCompletedValue() < 1)
 				{
-					// µÈ´ı fence Íê³É£¨×î¶à 1 Ãë£©
+					// ç­‰å¾… fence å®Œæˆï¼ˆæœ€å¤š 1 ç§’ï¼‰
 					const HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 					if (event != nullptr)
 					{
@@ -548,7 +544,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 	}
 	else if (hr == DXGI_ERROR_INVALID_CALL)
 	{
-		// ³¢ÊÔÍ¨¹ı ResizeTarget Ë¢ĞÂ´°¿Ú»º³åÇø×´Ì¬£¬È»ºóÖØÊÔ ResizeBuffers
+		// å°è¯•é€šè¿‡ ResizeTarget åˆ·æ–°çª—å£ç¼“å†²åŒºçŠ¶æ€ï¼Œç„¶åé‡è¯• ResizeBuffers
 		reshade::log::message(reshade::log::level::warning,
 			"IDXGISwapChain::ResizeBuffers failed with error code DXGI_ERROR_INVALID_CALL. "
 			"Attempting fallback via ResizeTarget.");
@@ -563,14 +559,14 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 			target_desc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
 			target_desc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
 
-			// µ÷ÓÃ ResizeTarget Í¨Öª´°¿Ú¹ÜÀíÆ÷¸üĞÂ»º³åÇø³ß´ç£¬
-			// Õâ¿ÉÒÔÇ¿ÖÆ DWM ÊÍ·Å¾ÉµÄ back buffer ÒıÓÃ
+			// è°ƒç”¨ ResizeTarget é€šçŸ¥çª—å£ç®¡ç†å™¨æ›´æ–°ç¼“å†²åŒºå°ºå¯¸ï¼Œ
+			// è¿™å¯ä»¥å¼ºåˆ¶ DWM é‡Šæ”¾æ—§çš„ back buffer å¼•ç”¨
 			g_in_dxgi_runtime = true;
 			_orig->ResizeTarget(&target_desc);
 			g_in_dxgi_runtime = was_in_dxgi_runtime;
 		}
 
-		// ÖØÊÔ ResizeBuffers
+		// é‡è¯• ResizeBuffers
 		g_in_dxgi_runtime = true;
 		hr = _orig->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
 		g_in_dxgi_runtime = was_in_dxgi_runtime;
@@ -960,8 +956,8 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers1(UINT BufferCount, UINT W
 		com_ptr<IUnknown> command_queue_proxy;
 		query_device(present_queues[i], command_queue_proxy);
 	}
-	// D3D12 µÄ GPU Í¬²½£ºÈ·±£ GPU Íê³ÉËùÓĞ¶Ô¾É back buffer µÄ·ÃÎÊ
-    // Ö®ºóÔÙµ÷ÓÃ ResizeBuffers1
+	// D3D12 çš„ GPU åŒæ­¥ï¼šç¡®ä¿ GPU å®Œæˆæ‰€æœ‰å¯¹æ—§ back buffer çš„è®¿é—®
+    // ä¹‹åå†è°ƒç”¨ ResizeBuffers1
 	if (_direct3d_version == reshade::api::device_api::d3d12)
 	{
 		auto *command_queue = static_cast<D3D12CommandQueue *>(_direct3d_command_queue);
@@ -998,7 +994,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers1(UINT BufferCount, UINT W
 	}
 	else if (hr == DXGI_ERROR_INVALID_CALL)
 	{
-		// ³¢ÊÔÍ¨¹ı ResizeTarget Ë¢ĞÂ´°¿Ú»º³åÇø×´Ì¬
+		// å°è¯•é€šè¿‡ ResizeTarget åˆ·æ–°çª—å£ç¼“å†²åŒºçŠ¶æ€
 		reshade::log::message(reshade::log::level::warning,
 			"IDXGISwapChain3::ResizeBuffers1 failed with error code DXGI_ERROR_INVALID_CALL. "
 			"Attempting fallback via ResizeTarget.");
@@ -1018,7 +1014,7 @@ HRESULT STDMETHODCALLTYPE DXGISwapChain::ResizeBuffers1(UINT BufferCount, UINT W
 			g_in_dxgi_runtime = was_in_dxgi_runtime;
 		}
 
-		// ÖØÊÔ ResizeBuffers1
+		// é‡è¯• ResizeBuffers1
 		g_in_dxgi_runtime = true;
 		hr = static_cast<IDXGISwapChain3 *>(_orig)->ResizeBuffers1(
 			BufferCount, Width, Height, NewFormat, SwapChainFlags,
@@ -1106,11 +1102,30 @@ private:
 	BOOL was_protected = FALSE;
 };
 
-void DXGISwapChain::on_init([[maybe_unused]] bool resize)
+void DXGISwapChain::on_init(bool resize)
 {
 	assert(!_is_initialized);
 
+	reshade::api::command_queue *graphics_queue = nullptr;
+	switch (_direct3d_version)
+	{
+	case reshade::api::device_api::d3d10:
+		graphics_queue = static_cast<D3D10Device *>(static_cast<ID3D10Device *>(_direct3d_device));
+		break;
+	case reshade::api::device_api::d3d11:
+		graphics_queue = static_cast<D3D11Device *>(static_cast<ID3D11Device *>(_direct3d_device))->_immediate_context;
+		break;
+	case reshade::api::device_api::d3d12:
+		graphics_queue = static_cast<D3D12CommandQueue *>(_direct3d_command_queue);
+		break;
+	}
+
 	const unique_direct3d_device_lock lock(_direct3d_device, _direct3d_version, _direct3d_version == reshade::api::device_api::d3d12 ? static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->_mutex : _impl_mutex);
+
+	// Some games (like Mass Effect: Andromeda) use the D3D11 immediate device context in a worker thread while the main thread is creating a swap chain
+	// Since it is also accessed during effect runtime creation, this has to happen while multi-thread protection is enabled
+	if (!resize)
+		reshade::create_effect_runtime(_impl, graphics_queue);
 
 #if RESHADE_ADDON
 	reshade::invoke_addon_event<reshade::addon_event::init_swapchain>(_impl, resize);
@@ -1135,18 +1150,12 @@ void DXGISwapChain::on_init([[maybe_unused]] bool resize)
 
 	_is_initialized = true;
 }
-void DXGISwapChain::on_reset([[maybe_unused]] bool resize)
+void DXGISwapChain::on_reset(bool resize)
 {
-	if (!_is_initialized)
-		return;
+	const unique_direct3d_device_lock lock(_direct3d_device, _direct3d_version, _direct3d_version == reshade::api::device_api::d3d12 ? static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->_mutex : _impl_mutex);
 
-	const unique_direct3d_device_lock lock(_direct3d_device, _direct3d_version,
-		_direct3d_version == reshade::api::device_api::d3d12
-			? static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->_mutex
-			: _impl_mutex);
-
-	// Ç¿ÖÆÇå³ı D3D context ×´Ì¬£¬ÊÍ·ÅËùÓĞ OM °ó¶¨£¬
-	// È·±£ºóĞø destroy_swapchain ºÍ ResizeBuffers ²»»á±»²ĞÁôÒıÓÃ×èÈû
+	// å¼ºåˆ¶æ¸…é™¤ D3D context çŠ¶æ€ï¼Œé‡Šæ”¾æ‰€æœ‰ OM ç»‘å®šï¼Œ
+	// ç¡®ä¿åç»­ destroy_swapchain å’Œ ResizeBuffers ä¸ä¼šè¢«æ®‹ç•™å¼•ç”¨é˜»å¡
 	switch (_direct3d_version)
 	{
 	case reshade::api::device_api::d3d10:
@@ -1166,20 +1175,27 @@ void DXGISwapChain::on_reset([[maybe_unused]] bool resize)
 		break;
 	}
 	case reshade::api::device_api::d3d12:
-		// D3D12 Ã»ÓĞ immediate context£¬ÎŞĞè ClearState
-		// ×ÊÔ´ÉúÃüÖÜÆÚÓÉ command queue fence ¹ÜÀí
+		// D3D12 æ²¡æœ‰ immediate contextï¼Œæ— éœ€ ClearState
+		// èµ„æºç”Ÿå‘½å‘¨æœŸç”± command queue fence ç®¡ç†
 		break;
 	}
 
-	reshade::reset_effect_runtime(_impl);
+	if (_is_initialized)
+	{
+		reshade::reset_effect_runtime(_impl);
 
 #if RESHADE_ADDON
-	// Ê¼ÖÕµ÷ÓÃ destroy_swapchain£¬È·±£ addon ÊÍ·ÅÆä»º´æµÄ back buffer ÒıÓÃ¡£
-	// ClearState + Flush ÒÑÈ·±£ D3D11 context ÎŞ²ĞÁô°ó¶¨£¬
-	// addon ÔÚ´ËÊÂ¼şÖĞÊÍ·ÅÒıÓÃ²»»áµ¼ÖÂ ResizeBuffers Ê§°Ü¡£
-	reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(_impl, resize);
+		// å§‹ç»ˆè°ƒç”¨ destroy_swapchainï¼Œç¡®ä¿ addon é‡Šæ”¾å…¶ç¼“å­˜çš„ back buffer å¼•ç”¨ã€‚
+		// ClearState + Flush å·²ç¡®ä¿ D3D11 context æ— æ®‹ç•™ç»‘å®šï¼Œ
+		// addon åœ¨æ­¤äº‹ä»¶ä¸­é‡Šæ”¾å¼•ç”¨ä¸ä¼šå¯¼è‡´ ResizeBuffers å¤±è´¥ã€‚
+		reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(_impl, resize);
 #endif
-	_is_initialized = false;
+
+		_is_initialized = false;
+	}
+
+	if (!resize)
+		reshade::destroy_effect_runtime(_impl);
 }
 
 void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_PARAMETERS *params)

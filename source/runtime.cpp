@@ -350,6 +350,23 @@ reshade::runtime::runtime(api::swapchain *swapchain, api::command_queue *graphic
 	std::error_code ec;
 	resolve_path(_config_path, ec);
 
+	// When the configuration location was explicitly chosen in the overlay settings ('ReShadePath.ini', mode 1 or 2), the newly selected
+	// directory may not contain a configuration file yet. Seed it from the previously used one, otherwise this first session would run with all
+	// search paths defaulting to the working directory (so no effects would be found) and the "only load when a configuration file exists"
+	// check in 'DllMain' would skip ReShade entirely on the following start.
+	// Mode 0 (or no guide file at all) keeps the official behavior untouched.
+	if (g_configured_base_path_mode > 0 && !std::filesystem::exists(_config_path, ec))
+	{
+		std::filesystem::create_directories(_config_path.parent_path(), ec);
+
+		std::filesystem::path previous_config_path = g_target_executable_path.parent_path() / L"ReShade.ini";
+		if (previous_config_path == _config_path || !std::filesystem::exists(previous_config_path, ec))
+			previous_config_path = g_reshade_dll_path.parent_path() / L"ReShade.ini";
+
+		if (previous_config_path != _config_path && std::filesystem::exists(previous_config_path, ec))
+			std::filesystem::copy_file(previous_config_path, _config_path, std::filesystem::copy_options::skip_existing, ec);
+	}
+
 	load_config();
 
 	fpng::fpng_init();
