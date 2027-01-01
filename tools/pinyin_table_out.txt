@@ -1,0 +1,30 @@
+﻿mapped chars: 3755   unmapped-in-region: 0   runs: 23   cluster-chars: 1822   monotonic: True
+letters in order: abcdefghjklmnopqrstwxyz
+
+// pinyin initial boundary table (generated from mozillazg/pinyin-data v0.16.1 + GB2312 level-1 order)
+// lookup: find last entry whose code <= current GBK code
+static constexpr struct PinyinRun { unsigned short code; char letter; } kPinyinInitialRuns[] = {
+    { 0xB0A1, 'a' },  // 36 chars
+    { 0xB1A1, 'b' },  // 93 chars
+    { 0xB3A1, 'c' },  // 92 chars
+    { 0xB5A1, 'd' },  // 94 chars
+    { 0xB6EA, 'e' },  // 21 chars
+    { 0xB7A2, 'f' },  // 93 chars
+    { 0xB9A1, 'g' },  // 93 chars
+    { 0xBAA1, 'h' },  // 94 chars
+    { 0xBDA1, 'j' },  // 94 chars
+    { 0xBFA6, 'k' },  // 87 chars
+    { 0xC1A1, 'l' },  // 94 chars
+    { 0xC3A1, 'm' },  // 94 chars
+    { 0xC4C3, 'n' },  // 60 chars
+    { 0xC5B6, 'o' },  // 8 chars
+    { 0xC5BE, 'p' },  // 65 chars
+    { 0xC7A1, 'q' },  // 93 chars
+    { 0xC8BB, 'r' },  // 59 chars
+    { 0xC9A1, 's' },  // 94 chars
+    { 0xCCA1, 't' },  // 94 chars
+    { 0xCEA1, 'w' },  // 83 chars
+    { 0xCFA1, 'x' },  // 93 chars
+    { 0xD2A1, 'y' },  // 94 chars
+    { 0xD6A1, 'z' },  // 94 chars
+};

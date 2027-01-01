@@ -115,6 +115,13 @@ namespace reshade::imgui
 		bool find_and_scroll_to_text(const std::string_view text, bool backwards = false, bool with_selection = false);
 
 		/// <summary>
+		/// Moves the cursor to the beginning of the specified zero-based <paramref name="line"/> and scrolls it into view.
+		/// </summary>
+		/// <param name="line">Zero-based line index to move the cursor to.</param>
+		/// <returns><see langword="true"/> when the line exists, <see langword="false"/> otherwise.</returns>
+		bool scroll_to_line(size_t line);
+
+		/// <summary>
 		/// Replaces the text of this text editor with the specified string.
 		/// </summary>
 		void set_text(const std::string_view text);

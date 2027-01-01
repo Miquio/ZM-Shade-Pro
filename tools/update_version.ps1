@@ -14,10 +14,10 @@ Param(
 # ============================================================
 
 # 内核 API 兼容版本（必须与 ReShade 上游内核一致，勿随产品版本修改）
-$apiVersion = 6, 8, 0
+$apiVersion = 6, 9, 1
 
 $exists = Test-Path $path
-$version = 1, 1, 0, 0
+$version = 1, 1, 1, 0
 
 # Get version from existing file
 if ($exists -and $(Get-Content $path | Out-String) -match "VERSION_FULL (\d+).(\d+).(\d+).(\d+)") {

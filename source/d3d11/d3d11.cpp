@@ -1,4 +1,4 @@
-/*
+ï»¿/*
  * Copyright (C) 2014 Patrick Mours
  * SPDX-License-Identifier: BSD-3-Clause OR MIT
  */
@@ -9,7 +9,9 @@
 #include "dxgi/dxgi_adapter.hpp"
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "hook_manager.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 
 extern thread_local bool g_in_dxgi_runtime;
 
@@ -24,8 +26,8 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *pAdapter, D3D_DRIVER_T
 		pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
 	reshade::log::message(reshade::log::level::info, "> Passing on to D3D11CreateDeviceAndSwapChain:");
 
-	// À¹½Ø WARP Èí¼şäÖÈ¾Éè±¸µÄ´´½¨£¬·ÀÖ¹ ANGLE Í¨¹ı WARP fallback Â·¾¶
-    // Ğ¹Â© D3D11 ÔËĞĞÊ±È«¾Ö COM ÒıÓÃ¡£ANGLE Ó¦Ê¹ÓÃÓ²¼şäÖÈ¾Â·¾¶»ò REFERENCE Â·¾¶¡£
+	// æ‹¦æˆª WARP è½¯ä»¶æ¸²æŸ“è®¾å¤‡çš„åˆ›å»ºï¼Œé˜²æ­¢ ANGLE é€šè¿‡ WARP fallback è·¯å¾„
+    // æ³„æ¼ D3D11 è¿è¡Œæ—¶å…¨å±€ COM å¼•ç”¨ã€‚ANGLE åº”ä½¿ç”¨ç¡¬ä»¶æ¸²æŸ“è·¯å¾„æˆ– REFERENCE è·¯å¾„ã€‚
 	if (DriverType == D3D_DRIVER_TYPE_WARP)
 	{
 		reshade::log::message(reshade::log::level::warning,
@@ -57,7 +59,8 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 		return E_FAIL;
 	}
 	com_ptr<DXGIAdapter> adapter_proxy;
-	if (pAdapter && SUCCEEDED(pAdapter->QueryInterface(&adapter_proxy)))
+	if (pAdapter &&
+		SUCCEEDED(pAdapter->QueryInterface(&adapter_proxy)))
 		pAdapter = adapter_proxy->_orig;
 
 #ifndef NDEBUG
@@ -129,7 +132,7 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 
 	reshade::log::message(reshade::log::level::info, "Using feature level %x.", feature_level);
 
-	auto device = *ppDevice;
+	ID3D11Device *&device = *ppDevice;
 	// Query for the DXGI device and immediate device context since we need to reference them in the proxy device
 	com_ptr<IDXGIDevice1> dxgi_device;
 	hr = device->QueryInterface(&dxgi_device);
@@ -148,8 +151,8 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 		// Only create proxy factory when not using vtable hooking for 'IDXGIFactory::CreateSwapChain'
 		if (!reshade::hooks::is_hooked(reshade::hooks::vtable_from_instance(factory.get()) + 10))
 		{
-			factory = com_ptr<IDXGIFactory>(new DXGIFactory(factory.release()), true);
-			adapter = com_ptr<IDXGIAdapter>(new DXGIAdapter(factory.get(), adapter.release()), true);
+			factory = com_ptr<IDXGIFactory>(DXGIFactory::wrap(factory.release()), true);
+			adapter = com_ptr<IDXGIAdapter>(DXGIAdapter::wrap(factory.get(), adapter.release()), true);
 		}
 	}
 	else
@@ -177,13 +180,15 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 		ID3D11DeviceContext *device_context = nullptr;
 		device->GetImmediateContext(&device_context);
 
-		// Change device to proxy for swap chain creation below
-		device = device_proxy = new D3D11Device(adapter.get(), dxgi_device.get(), device);
-		device_proxy->_immediate_context = new D3D11DeviceContext(device_proxy, device_context);
+		device_proxy = D3D11Device::wrap(adapter.get(), dxgi_device.get(), device);
+		device_proxy->_immediate_context = D3D11DeviceContext::wrap(device_proxy, device_context);
 #if RESHADE_ADDON >= 2
 		if (feature_level > orig_feature_level)
 			device_proxy->_orig_feature_level = orig_feature_level;
 #endif
+
+		// Change device to proxy for swap chain creation below
+		device = device_proxy;
 	}
 
 	// Swap chain creation is piped through the 'IDXGIFactory::CreateSwapChain' function hook
@@ -212,7 +217,6 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 				static_cast<ID3D11Device *>(device_proxy), device_proxy->_orig,
 				static_cast<IDXGIDevice1 *>(device_proxy), static_cast<DXGIDevice *>(device_proxy)->_orig);
 #endif
-			*ppDevice = device_proxy;
 		}
 
 		if (ppImmediateContext != nullptr)
@@ -223,9 +227,9 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, 
 	}
 	else
 	{
-		*ppDevice = nullptr;
 		// Swap chain creation failed, so do clean up
 		device->Release();
+		device = nullptr;
 	}
 
 	return hr;

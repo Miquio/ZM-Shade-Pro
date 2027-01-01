@@ -692,6 +692,21 @@ void reshade::imgui::code_editor::render(const char *title, const uint32_t palet
 	}
 }
 
+bool reshade::imgui::code_editor::scroll_to_line(size_t line)
+{
+	if (_lines.empty() || line >= _lines.size())
+		return false;
+
+	// 光标放到行首（而不是维持原列号），方便用户直接看到该行的开头
+	_cursor_pos = text_pos(line, 0);
+	// 取消选区，避免旧选区把光标位置重新吸附回去
+	_select_beg = _select_end = _cursor_pos;
+	_cursor_anim = 0;
+	// 置位后，下一次 render() 会把该行滚动到可见区域
+	_scroll_to_cursor = true;
+	return true;
+}
+
 void reshade::imgui::code_editor::select(const text_pos &beg, const text_pos &end, selection_mode mode)
 {
 	assert(beg.line < _lines.size());

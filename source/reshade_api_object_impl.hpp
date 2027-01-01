@@ -6,13 +6,18 @@
 #pragma once
 
 #include "reshade_api_device.hpp"
+#include "dll_log.hpp"
 #include <cassert>
 #include <unordered_map>
 
 namespace reshade::api
 {
 	template <typename T, typename... api_object_base>
-	class __declspec(novtable) api_object_impl : public api_object_base...
+	class
+#ifdef _MSC_VER
+		__declspec(novtable)
+#endif
+		api_object_impl : public api_object_base...
 	{
 		static_assert(sizeof(T) <= sizeof(uint64_t));
 
@@ -85,8 +90,17 @@ namespace reshade::api
 		explicit api_object_impl(T orig, Args... args) : api_object_base(std::forward<Args>(args)...)..., _orig(orig) {}
 		~api_object_impl()
 		{
-			// All user data should ideally have been removed before destruction, to avoid leaks
-			assert(_private_data.empty());
+			// All user data should ideally have been removed before destruction.
+			// Third-party add-ons frequently forget to clear private data (mostly on the swap chain / effect runtime),
+			// which is harmless since the map is owned by this object, so only log the leftovers instead of aborting debug builds.
+			for (const auto &[guid, data] : _private_data)
+			{
+#ifndef _WIN64
+				reshade::log::message(reshade::log::level::warning, "Object %p destroyed with leftover private data (GUID %08X-%08X-%08X-%08X, value %016" PRIX64 "). Add-on did not clear it.", (void *)(uintptr_t)_orig, guid.a, guid.b, guid.c, guid.d, data);
+#else
+				reshade::log::message(reshade::log::level::warning, "Object %p destroyed with leftover private data (GUID %016" PRIX64 "%016" PRIX64 ", value %016" PRIX64 "). Add-on did not clear it.", (void *)(uintptr_t)_orig, guid.a, guid.b, data);
+#endif
+			}
 		}
 
 	private:

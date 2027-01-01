@@ -40,5 +40,13 @@ packages/
 Thumbs.db
 
 # Versioning and setup files
+/res/[Vv]ersion.h
 /setup/*.ini
 /setup/Properties/AssemblyInfo.cs
+
+# Manual backups and probe artifacts
+*.bak_*
+.probe_*.txt
+.write_test
+zm_backup_*.tar.gz
+ZM-Shade-Pro*.zip

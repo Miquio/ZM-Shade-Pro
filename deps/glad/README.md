@@ -1,15 +1,8 @@
 glad
 ====
 
-Vulkan/GL/GLES/EGL/GLX/WGL Loader-Generator based on the official specifications
+Vulkan/GL/GLES/EGL/GLX/WGL loader generator based on the official specifications
 for multiple languages.
-
-Check out the [webservice for glad2](https://glad.sh) to generate the files you need!
-
-
-**NOTE:** This is the 2.0 branch, which adds more functionality but changes the API.
-
-Some languages are only available in the [glad1 generator](https://glad.dav1d.de).
 
 ## Examples
 
@@ -60,6 +53,8 @@ Examples can be found [in the example directory](/example). Some examples:
     * [GL GLFW](example/c/gl_glfw.c)
     * [GL GLFW On-Demand loading](example/c/gl_glfw_on_demand.c)
     * [GL GLFW Multiple Windows/Contexts](example/c++/multiwin_mx/)
+    * [GL SDL3 Callbacks](example/c/gl_sdl3_callbacks.c)
+    * [GL SDL3](example/c/gl_sdl3.c)
     * [GL SDL2](example/c/gl_sdl2.c)
     * [Vulkan GLFW](example/c/vulkan_tri_glfw/)
     * [GLX](example/c/glx.c)
